@@ -1,24 +1,26 @@
-import sys
 import os
 
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app")))
 from logging.config import fileConfig
 
-from sqlalchemy import engine_from_config
-from sqlalchemy import pool
-
-# اضافه کردن مسیر پوشه app برای پیدا کردن models.py
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app")))
-from models import Base
-
-target_metadata = Base.metadata
-
 from alembic import context
+from sqlalchemy import engine_from_config, pool
+from sqlalchemy.engine import make_url
+
+
 config = context.config
+
+
+# دریافت آدرس دیتابیس از متغیر محیطی
+database_url = make_url(
+    os.environ["DATABASE_URL"]
+).set(drivername="postgresql+psycopg2")
+
 
 config.set_main_option(
     "sqlalchemy.url",
-    "postgresql+psycopg2://postgres:4400385574@127.0.0.1:5432/postgres",
+    database_url.render_as_string(
+        hide_password=False
+    ).replace("%", "%%")
 )
 
 
@@ -26,10 +28,14 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 
+# استفاده از Migrationهای دستی
+target_metadata = None
+
+
 def run_migrations_offline() -> None:
-    url = config.get_main_option("sqlalchemy.url")
+
     context.configure(
-        url=url,
+        url=config.get_main_option("sqlalchemy.url"),
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
@@ -40,6 +46,7 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
+
     connectable = engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
@@ -47,7 +54,11 @@ def run_migrations_online() -> None:
     )
 
     with connectable.connect() as connection:
-        context.configure(connection=connection, target_metadata=target_metadata)
+
+        context.configure(
+            connection=connection,
+            target_metadata=target_metadata,
+        )
 
         with context.begin_transaction():
             context.run_migrations()
