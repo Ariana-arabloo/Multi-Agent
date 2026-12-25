@@ -7,6 +7,11 @@ from langchain_core.messages import (
     message_to_dict,
 )
 
+from app.repositories.projects import (
+    WAITING_FOR_HUMAN,
+    mark_project_waiting_for_human,
+)
+
 
 # تبدیل پیام‌های LangChain به JSON
 def _encode(value):
@@ -39,7 +44,7 @@ async def insert_snapshot(
     workflow_run_id: str,
     freeze_seq: int,
     state: dict,
-) -> int:
+) -> tuple[int, bool]:
 
     if not workflow_run_id.strip() or freeze_seq < 1:
         raise ValueError("Invalid freeze identity")
@@ -77,6 +82,9 @@ async def insert_snapshot(
         state_json,
     )
 
+    # تشخیص جدید یا تکراری بودن چک‌پوینت
+    is_new_snapshot = snapshot_id is not None
+
     # جلوگیری از ثبت مجدد چک‌پوینت هنگام Retry
     if snapshot_id is None:
 
@@ -100,10 +108,10 @@ async def insert_snapshot(
                 "Conflicting snapshot for this run and freeze"
             )
 
-    return snapshot_id
+    return snapshot_id, is_new_snapshot
 
 
-# مدیریت اتصال و تراکنش دیتابیس
+# ذخیره چک‌پوینت و تغییر وضعیت پروژه
 async def save_snapshot(
     pool: asyncpg.Pool,
     project_id: int,
@@ -112,14 +120,32 @@ async def save_snapshot(
     state: dict,
 ) -> int:
 
+    # اضافه کردن وضعیت فریز به JSONB
+    freeze_state = {
+        **state,
+        "status": WAITING_FOR_HUMAN,
+    }
+
     async with pool.acquire() as conn:
 
+        # اجرای هر دو عملیات در یک تراکنش مشترک
         async with conn.transaction():
 
-            return await insert_snapshot(
+            # ذخیره اطلاعات GraphState
+            snapshot_id, is_new_snapshot = await insert_snapshot(
                 conn,
                 project_id,
                 workflow_run_id,
                 freeze_seq,
-                state,
+                freeze_state,
             )
+
+            # تغییر وضعیت پروژه فقط برای چک‌پوینت جدید
+            if is_new_snapshot:
+
+                await mark_project_waiting_for_human(
+                    conn,
+                    project_id,
+                )
+
+            return snapshot_id

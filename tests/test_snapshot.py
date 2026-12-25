@@ -122,7 +122,10 @@ async def test_save_snapshot_jsonb(project):
         restored["messages"]
     )
 
-    assert restored == state
+    assert restored == {
+        **state,
+        "status": "Waiting_for_Human",
+    }
 
 
 # تست دوم: جلوگیری از ثبت چک‌پوینت تکراری
