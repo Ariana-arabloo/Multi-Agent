@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   postgres:
     image: pgvector/pgvector:pg16
@@ -9,7 +7,7 @@ services:
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: my_database
     ports:
-      - "5432:5432"
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     networks:
@@ -52,10 +50,12 @@ services:
       - temporal
 
   fastapi:
-    build: .
+    build:
+      context: ..
+      dockerfile: app/Dockerfile
     container_name: fastapi_app
     restart: always
-    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
     ports:
       - "8000:8000"
     environment:
@@ -64,6 +64,25 @@ services:
     depends_on:
       - postgres
       - redis
+      - temporal
+    networks:
+      - app-network
+
+  worker:
+    profiles:
+      - worker
+    build:
+      context: ..
+      dockerfile: app/Dockerfile
+    container_name: temporal_worker
+    restart: "no"
+    command: python -u worker.py
+    environment:
+      DATABASE_URL: ${WORKER_DATABASE_URL:-postgresql://postgres:postgres@postgres:5432/my_database}
+      TEMPORAL_ADDRESS: temporal:7233
+      TEMPORAL_TASK_QUEUE: ${TEMPORAL_TASK_QUEUE:-agent-freeze-queue}
+    depends_on:
+      - postgres
       - temporal
     networks:
       - app-network

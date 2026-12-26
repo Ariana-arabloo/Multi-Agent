@@ -1,0 +1,55 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: freeze_test
+      POSTGRES_PASSWORD: local_test_only
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -h 127.0.0.1 -U postgres -d freeze_test
+      interval: 2s
+      timeout: 4s
+      retries: 45
+
+    ports:
+      - "127.0.0.1::5432"
+
+  temporal:
+    image: temporalio/temporal:latest
+
+    command:
+      - server
+      - start-dev
+      - --ip
+      - 0.0.0.0
+
+    ports:
+      - "127.0.0.1::7233"
+      - "127.0.0.1::8233"
+
+  worker:
+    build:
+      context: ..
+      dockerfile: app/Dockerfile
+
+    restart: "no"
+
+    command:
+      - python
+      - -u
+      - worker.py
+
+    environment:
+      DATABASE_URL: postgresql://postgres:local_test_only@db:5432/freeze_test
+      TEMPORAL_ADDRESS: temporal:7233
+      TEMPORAL_TASK_QUEUE: recovery-only
+
+    depends_on:
+      db:
+        condition: service_healthy
+      temporal:
+        condition: service_started

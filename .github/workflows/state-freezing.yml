@@ -1,0 +1,194 @@
+name: State Freezing CI
+
+on:
+  push:
+    branches:
+      - feature/state-freezing
+
+permissions:
+  contents: read
+
+jobs:
+  state-freezing-tests:
+    name: State Freezing - 18 Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      RUN_CRASH_RECOVERY: "1"
+      SHOW_RECOVERY_UI: "0"
+      PYTHONUNBUFFERED: "1"
+      POETRY_VIRTUALENVS_IN_PROJECT: "true"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Poetry
+        run: |
+          python -m pip install "poetry>=2,<3"
+          poetry --version
+
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: ${{ runner.os }}-python-3.12-poetry-${{ hashFiles('poetry.lock', 'pyproject.toml') }}
+
+      - name: Install project dependencies
+        run: |
+          poetry install --no-root --with dev --no-interaction --no-ansi
+
+      - name: Check Docker
+        run: |
+          docker --version
+          docker compose version
+
+      - name: Validate Docker Compose files
+        run: |
+          docker compose -f app/docker-compose.yml --profile worker config --quiet
+          docker compose -f tests/compose.recovery.yml config --quiet
+
+      - name: Start PostgreSQL and Temporal
+        run: |
+          docker compose -p freeze-ci \
+            -f tests/compose.recovery.yml \
+            up -d --wait --wait-timeout 120 db temporal
+
+      - name: Configure test environment
+        run: |
+          DB_ADDRESS=$(docker compose -p freeze-ci \
+            -f tests/compose.recovery.yml port db 5432)
+
+          TEMPORAL_ADDRESS=$(docker compose -p freeze-ci \
+            -f tests/compose.recovery.yml port temporal 7233)
+
+          DB_URL="postgresql://postgres:local_test_only@${DB_ADDRESS}/freeze_test"
+
+          echo "DATABASE_URL=$DB_URL" >> "$GITHUB_ENV"
+          echo "TEST_DATABASE_URL=$DB_URL" >> "$GITHUB_ENV"
+          echo "TEMPORAL_ADDRESS=$TEMPORAL_ADDRESS" >> "$GITHUB_ENV"
+
+          echo "Test environment configured successfully."
+
+      - name: Wait for Temporal
+        run: |
+          poetry run python - <<'PY'
+          import asyncio
+          import os
+          from temporalio.client import Client
+
+          async def wait_for_temporal():
+              address = os.environ["TEMPORAL_ADDRESS"]
+
+              for attempt in range(60):
+                  try:
+                      client = await asyncio.wait_for(
+                          Client.connect(address),
+                          timeout=5,
+                      )
+
+                      healthy = await asyncio.wait_for(
+                          client.service_client.check_health(),
+                          timeout=5,
+                      )
+
+                      if healthy:
+                          print("Temporal is ready.")
+                          return
+
+                  except Exception as exc:
+                      print(f"Waiting for Temporal: {attempt + 1}/60 - {exc}")
+
+                  await asyncio.sleep(2)
+
+              raise RuntimeError("Temporal did not become ready")
+
+          asyncio.run(wait_for_temporal())
+          PY
+
+      - name: Run database migrations
+        run: |
+          poetry run python -m alembic upgrade head
+          poetry run python -m alembic current
+
+      - name: Run all 18 State Freezing tests
+        run: |
+          poetry run python -m pytest \
+            tests/test_snapshot.py \
+            tests/test_project_status.py \
+            tests/test_router.py \
+            test_graph.py \
+            tests/test_activities.py \
+            tests/test_workflow_freezing.py \
+            tests/test_crash_recovery.py \
+            -v -s \
+            --tb=short \
+            --disable-warnings \
+            -o asyncio_default_fixture_loop_scope=function \
+            --junitxml=results.xml
+
+      - name: Verify test results
+        if: always() && hashFiles('results.xml') != ''
+        run: |
+          python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+
+          root = ET.parse("results.xml").getroot()
+          cases = root.findall(".//testcase")
+
+          total = len(cases)
+          failed = sum(c.find("failure") is not None for c in cases)
+          errors = sum(c.find("error") is not None for c in cases)
+          skipped = sum(c.find("skipped") is not None for c in cases)
+          passed = total - failed - errors - skipped
+
+          summary = f"""
+          ## State Freezing Test Results
+
+          | Result | Count |
+          |--------|------:|
+          | Total | {total} |
+          | Passed | {passed} |
+          | Failed | {failed} |
+          | Errors | {errors} |
+          | Skipped | {skipped} |
+          """
+
+          print(summary)
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as file:
+              file.write(summary.replace("\n          ", "\n"))
+
+          if passed < 18 or failed or errors or skipped:
+              raise SystemExit("Required tests did not all pass.")
+
+          print("PASS: All State Freezing tests completed successfully.")
+          PY
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: state-freezing-test-results
+          path: results.xml
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Show Docker logs on failure
+        if: failure()
+        run: |
+          docker compose -p freeze-ci \
+            -f tests/compose.recovery.yml logs --tail=100
+
+      - name: Cleanup test environment
+        if: always()
+        run: |
+          docker compose -p freeze-ci \
+            -f tests/compose.recovery.yml down -v --remove-orphans
