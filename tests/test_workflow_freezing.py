@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import httpx
 
 from uuid import uuid4
 
@@ -45,7 +46,7 @@ async def scheduled_activities(handle):
 
 
 @pytest.mark.asyncio
-async def test_workflow_freezes_and_resumes(project):
+async def test_workflow_freezes_and_resumes(project, monkeypatch):
 
     pool, project_id, _ = project
 
@@ -119,6 +120,58 @@ async def test_workflow_freezes_and_resumes(project):
                 assert await scheduled_activities(first) == expected
 
                 print("PASS: Workflow 1 frozen and checkpoint saved")
+                
+                litellm_requests = []
+
+                original_send = httpx.AsyncClient.send
+
+                async def monitor_litellm(
+                    client,
+                    request,
+                    *args,
+                    **kwargs,
+                ):
+                    if (
+                        request.url.port == 4000
+                        and request.url.path == "/chat/completions"
+                    ):
+                        litellm_requests.append(str(request.url))
+
+                        raise AssertionError(
+                            "Unexpected LiteLLM request during freeze"
+                        )
+
+                    return await original_send(
+                        client,
+                        request,
+                        *args,
+                        **kwargs,
+                    )
+
+                with monkeypatch.context() as patch:
+
+                    patch.setattr(
+                        httpx.AsyncClient,
+                        "send",
+                        monitor_litellm,
+                    )
+
+                    await asyncio.sleep(5)
+
+                    current_state = await first.query(
+                        AgenticWorkflow.freeze_status
+                    )
+
+                    assert current_state["frozen"] is True
+                    assert current_state["phase"] == "Waiting_for_Human"
+
+                    assert await scheduled_activities(first) == expected
+
+                    assert len(litellm_requests) == 0
+
+                    print("PASS: Workflow remained frozen.")
+                    print("PASS: No additional activities scheduled.")
+                    print("PASS: LiteLLM requests during freeze: 0")
 
                 # اجرای پروژه دوم روی همان Worker
                 second = await client.start_workflow(
