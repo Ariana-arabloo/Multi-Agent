@@ -1,16 +1,17 @@
-name: State Freezing CI
+name: State Freezing CI and Human Mediation CI
 
 on:
   push:
     branches:
       - feature/state-freezing
+      - feature/human-mediation
 
 permissions:
   contents: read
 
 jobs:
   state-freezing-tests:
-    name: State Freezing - 18 Tests
+    name: State Freezing and Human Mediation Tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -117,7 +118,7 @@ jobs:
           poetry run python -m alembic upgrade head
           poetry run python -m alembic current
 
-      - name: Run all 18 State Freezing tests
+            - name: Run State Freezing and Human Mediation tests
         run: |
           poetry run python -m pytest \
             tests/test_snapshot.py \
@@ -127,6 +128,12 @@ jobs:
             tests/test_activities.py \
             tests/test_workflow_freezing.py \
             tests/test_crash_recovery.py \
+            tests/test_iteration_count.py \
+            tests/test_max_iterations.py \
+            tests/test_state.py \
+            tests/test_mediation_schemas.py \
+            tests/test_mediation_resume.py \
+            tests/test_temporal_mediation.py \
             -v -s \
             --tb=short \
             --disable-warnings \
@@ -166,10 +173,10 @@ jobs:
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as file:
               file.write(summary.replace("\n          ", "\n"))
 
-          if passed < 18 or failed or errors or skipped:
-              raise SystemExit("Required tests did not all pass.")
+          if passed < 50 or failed or errors or skipped:
+             raise SystemExit("Required tests did not all pass.")
 
-          print("PASS: All State Freezing tests completed successfully.")
+          print("PASS: All State Freezing and Human Mediation tests passed.")
           PY
 
       - name: Upload test report
