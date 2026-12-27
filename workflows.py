@@ -4,6 +4,9 @@ from temporalio import workflow
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ApplicationError
 
+with workflow.unsafe.imports_passed_through():
+    from mediation import normalize_decision
+
 
 RETRY_POLICY = RetryPolicy(
     non_retryable_error_types=[
@@ -117,23 +120,30 @@ class AgenticWorkflow:
 
         return state
 
-    # دریافت تصمیم انسان
+        # دریافت و اعتبارسنجی تصمیم انسان
     @workflow.signal
     def submit_mediation(
         self,
         freeze_seq: int,
-        decision: str,
+        decision: str | dict,
     ):
 
         if (
             self.phase in ("Saving", "Waiting_for_Human")
             and freeze_seq == self.freeze_seq
             and self.mediation_decision is None
-            and decision.strip()
         ):
 
-            self.mediation_decision = decision.strip()
+            try:
 
+                self.mediation_decision = normalize_decision(
+                    decision
+                )
+
+            except ValueError:
+
+                # نادیده گرفتن تصمیم نامعتبر
+                return
     # بررسی وضعیت فعلی Workflow
     @workflow.query
     def freeze_status(self) -> dict:

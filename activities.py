@@ -1,6 +1,7 @@
 import asyncpg
 import httpx
 
+from mediation import resume_fields
 from temporalio import activity
 from langchain_core.messages import (
     HumanMessage,
@@ -40,13 +41,16 @@ async def call_litellm_activity(prompt: str) -> str:
 async def run_graph_activity(
     prompt: str,
     previous_state: dict | None = None,
-    mediation_decision: str | None = None,
+    mediation_decision: str | dict | None = None,
 ) -> dict:
 
+    # اجرای اولیه گراف
     if previous_state is None:
 
         state = {
-            "messages": [HumanMessage(content=prompt)],
+            "messages": [
+                HumanMessage(content=prompt)
+            ],
             "iteration_count": 0,
             "is_approved": False,
             "variables": {},
@@ -55,31 +59,38 @@ async def run_graph_activity(
             "status": "Running",
         }
 
+    # ادامه اجرای گراف بعد از تصمیم انسان
     else:
 
-        if not mediation_decision or not mediation_decision.strip():
-            raise ValueError("A human decision is required")
+        if mediation_decision is None:
 
+            raise ValueError(
+                "A human decision is required"
+            )
+
+        # آماده‌سازی تصمیم و ریست شمارنده
+        fields, instruction = resume_fields(
+            mediation_decision
+        )
+
+        # حفظ اطلاعات قبلی و تزریق تصمیم جدید
         state = {
             **previous_state,
+            **fields,
             "messages": messages_from_dict(
                 previous_state["messages"]
             ) + [
-                HumanMessage(content=mediation_decision)
+                HumanMessage(content=instruction)
             ],
-            "iteration_count": 0,
-            "is_approved": False,
-            "status": "Running",
-            "mediation_decision": mediation_decision,
         }
 
+    # اجرای گراف
     result = await build_graph().ainvoke(
         state,
         {"recursion_limit": 12},
     )
 
     return serialize_state(result)
-
 
 class SnapshotActivities:
 
