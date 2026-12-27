@@ -107,9 +107,17 @@ class SnapshotActivities:
     ) -> int:
 
         if state.get("status") != "human_mediation":
+
             raise ValueError(
                 "Graph has not reached human mediation"
             )
+
+        # دریافت شناسه Workflow از Temporal
+        workflow_id = (
+            activity.info().workflow_id
+            if activity.in_activity()
+            else None
+        )
 
         return await save_snapshot(
             self.pool,
@@ -117,6 +125,7 @@ class SnapshotActivities:
             workflow_run_id,
             freeze_seq,
             state,
+            workflow_id=workflow_id,
         )
 
     @activity.defn(name="set_project_status")

@@ -24,7 +24,7 @@ def _encode(value):
     )
 
 
-# تبدیل کل GraphState به ساختار قابل ذخیره‌سازی
+# تبدیل GraphState به ساختار قابل ذخیره‌سازی
 def serialize_state(state: dict) -> dict:
 
     return json.loads(
@@ -37,13 +37,14 @@ def serialize_state(state: dict) -> dict:
     )
 
 
-# ذخیره چک‌پوینت در PostgreSQL
+# ثبت Snapshot در PostgreSQL
 async def insert_snapshot(
     conn: asyncpg.Connection,
     project_id: int,
     workflow_run_id: str,
     freeze_seq: int,
     state: dict,
+    workflow_id: str | None = None,
 ) -> tuple[int, bool]:
 
     if not workflow_run_id.strip() or freeze_seq < 1:
@@ -63,6 +64,7 @@ async def insert_snapshot(
             workflow_run_id,
             freeze_seq,
             state_data,
+            workflow_id,
             updated_at
         )
         VALUES (
@@ -70,6 +72,7 @@ async def insert_snapshot(
             $2,
             $3,
             $4::jsonb,
+            $5,
             CURRENT_TIMESTAMP AT TIME ZONE 'UTC'
         )
         ON CONFLICT ON CONSTRAINT uq_freeze
@@ -80,12 +83,12 @@ async def insert_snapshot(
         workflow_run_id,
         freeze_seq,
         state_json,
+        workflow_id,
     )
 
-    # تشخیص جدید یا تکراری بودن چک‌پوینت
     is_new_snapshot = snapshot_id is not None
 
-    # جلوگیری از ثبت مجدد چک‌پوینت هنگام Retry
+    # جلوگیری از ثبت Snapshot تکراری
     if snapshot_id is None:
 
         snapshot_id = await conn.fetchval(
@@ -104,6 +107,7 @@ async def insert_snapshot(
         )
 
         if snapshot_id is None:
+
             raise ValueError(
                 "Conflicting snapshot for this run and freeze"
             )
@@ -111,16 +115,16 @@ async def insert_snapshot(
     return snapshot_id, is_new_snapshot
 
 
-# ذخیره چک‌پوینت و تغییر وضعیت پروژه
+# ذخیره Snapshot و تغییر وضعیت پروژه
 async def save_snapshot(
     pool: asyncpg.Pool,
     project_id: int,
     workflow_run_id: str,
     freeze_seq: int,
     state: dict,
+    workflow_id: str | None = None,
 ) -> int:
 
-    # اضافه کردن وضعیت فریز به JSONB
     freeze_state = {
         **state,
         "status": WAITING_FOR_HUMAN,
@@ -128,19 +132,17 @@ async def save_snapshot(
 
     async with pool.acquire() as conn:
 
-        # اجرای هر دو عملیات در یک تراکنش مشترک
         async with conn.transaction():
 
-            # ذخیره اطلاعات GraphState
             snapshot_id, is_new_snapshot = await insert_snapshot(
                 conn,
                 project_id,
                 workflow_run_id,
                 freeze_seq,
                 freeze_state,
+                workflow_id,
             )
 
-            # تغییر وضعیت پروژه فقط برای چک‌پوینت جدید
             if is_new_snapshot:
 
                 await mark_project_waiting_for_human(

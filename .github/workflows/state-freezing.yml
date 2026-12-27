@@ -134,6 +134,7 @@ jobs:
             tests/test_mediation_schemas.py \
             tests/test_mediation_resume.py \
             tests/test_temporal_mediation.py \
+            tests/test_mediation_api.py \
             -v -s \
             --tb=short \
             --disable-warnings \
@@ -173,7 +174,7 @@ jobs:
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as file:
               file.write(summary.replace("\n          ", "\n"))
 
-          if passed < 50 or failed or errors or skipped:
+          if passed < 75 or failed or errors or skipped:
              raise SystemExit("Required tests did not all pass.")
 
           print("PASS: All State Freezing and Human Mediation tests passed.")
