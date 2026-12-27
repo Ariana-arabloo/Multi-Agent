@@ -118,7 +118,7 @@ jobs:
           poetry run python -m alembic upgrade head
           poetry run python -m alembic current
 
-            - name: Run State Freezing and Human Mediation tests
+      - name: Run State Freezing and Human Mediation tests
         run: |
           poetry run python -m pytest \
             tests/test_snapshot.py \
