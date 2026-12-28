@@ -143,7 +143,10 @@ def human_mediation_node(state: AgentState):
 
     # ثبت وضعیت توقف در State
     return {
-        "status": "human_mediation",
-        "stop_reason": event["reason"],
-        "history": ["human_mediation"],
+    "status": "human_mediation",
+    "stop_reason": event["reason"],
+    "source_node": "1",
+    "target_node": "3",
+    "history": ["human_mediation"],
     }
+    

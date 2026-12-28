@@ -39,6 +39,9 @@ class AgentState(TypedDict):
 
     # تصمیم کاربر انسانی
     mediation_decision: NotRequired[str | dict[str, str]]
+    
+    source_node: NotRequired[str]
+    target_node: NotRequired[str]
 
 
 def iteration_limit(state: AgentState) -> int:

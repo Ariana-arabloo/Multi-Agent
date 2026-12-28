@@ -9,7 +9,7 @@ from fastapi import (
     status,
     Request,
 )
-
+from app.events import event_manager
 from fastapi.responses import JSONResponse
 
 from fastapi.middleware.cors import CORSMiddleware
@@ -89,48 +89,37 @@ async def stream_project_events(project_id: str):
 
     async def event_generator():
 
-        yield {
-            "data": json.dumps(
-                {
-                    "node_id": "system",
-                    "status": "connected",
-                }
-            )
-        }
+        queue = event_manager.subscribe(project_id)
 
-        await asyncio.sleep(2)
-
-        yield {
-            "data": json.dumps(
-                {
-                    "node_id": "3",
-                    "status": "processing",
-                }
-            )
-        }
-
-        await asyncio.sleep(3)
-
-        yield {
-            "data": json.dumps(
-                {
-                    "node_id": "3",
-                    "status": "success",
-                }
-            )
-        }
-
-        while True:
-
-            await asyncio.sleep(15)
+        try:
 
             yield {
-                "data": json.dumps(
-                    {
-                        "node_id": "system",
-                        "status": "ping",
-                    }
-                )
+                "data": json.dumps({
+                    "type": "CONNECTED",
+                    "project_id": project_id,
+                    "status": "connected",
+                })
             }
 
-    return EventSourceResponse(event_generator())
+            while True:
+
+                event = await queue.get()
+
+                yield {
+                    "data": json.dumps(
+                        event,
+                        ensure_ascii=False,
+                    )
+                }
+
+        finally:
+
+            event_manager.unsubscribe(
+                project_id,
+                queue,
+            )
+
+    return EventSourceResponse(
+        event_generator(),
+        ping=15,
+    )

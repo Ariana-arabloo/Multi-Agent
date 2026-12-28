@@ -5,6 +5,7 @@ import os
 
 from contextlib import asynccontextmanager, suppress
 
+from app.events import event_manager, CHANNEL
 import asyncpg
 
 from fastapi import (
@@ -376,6 +377,7 @@ async def mediation_lifespan(app: FastAPI):
         yield
         return
 
+    # ایجاد Pool دیتابیس
     async with asyncpg.create_pool(
         database_url,
         min_size=1,
@@ -383,25 +385,47 @@ async def mediation_lifespan(app: FastAPI):
     ) as pool:
 
         app.state.mediation_pool = pool
-
         app.state.mediation_wake = asyncio.Event()
 
-        task = asyncio.create_task(
-            dispatch(
-                pool,
-                app.state.mediation_wake,
-            )
-        )
+        # اتصال اختصاصی برای دریافت رویدادهای PostgreSQL
+        listener = await asyncpg.connect(database_url)
 
         try:
 
-            yield
+            await listener.add_listener(
+                CHANNEL,
+                event_manager.on_notification,
+            )
+
+            logger.info("SSE Listener started")
+
+            # اجرای پردازش پس‌زمینه داوری
+            task = asyncio.create_task(
+                dispatch(
+                    pool,
+                    app.state.mediation_wake,
+                )
+            )
+
+            try:
+
+                # فعال نگه داشتن اتصال‌ها در طول اجرای برنامه
+                yield
+
+            finally:
+
+                # توقف پردازش پس‌زمینه
+                task.cancel()
+
+                with suppress(asyncio.CancelledError):
+                    await task
 
         finally:
 
-            task.cancel()
-
-            with suppress(asyncio.CancelledError):
-                await task
+            # بستن اتصال Listener هنگام توقف برنامه
+            await listener.close()
 
             app.state.mediation_pool = None
+
+            logger.info("SSE Listener stopped")
+            
