@@ -1,27 +1,36 @@
-// src/services/api.js
+// آدرس پایه بک‌اند
+export const BASE_URL = (
+  import.meta.env.VITE_API_BASE_URL ||
+  'http://127.0.0.1:8001/api/v1'
+).replace(/\/+$/, '');
 
-const BASE_URL = 'http://localhost:8000/api/v1'; // آدرس پایه بک‌اند خودت رو چک کن
 
-export const startNewProject = async (projectData) => {
-  try {
-    // ارسال درخواست POST به بک‌اند
-    const response = await fetch(`${BASE_URL}/projects`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      // اگر دیتایی مثل اسم پروژه داری اینجا بفرست، وگرنه یک آبجکت خالی
-      body: JSON.stringify(projectData || {}), 
-    });
+// ارسال درخواست ساخت پروژه
+export const startNewProject = async (projectData = {}) => {
 
-    if (!response.ok) {
-      throw new Error('خطا در شروع پروژه');
-    }
+  const response = await fetch(`${BASE_URL}/projects`, {
+    method: 'POST',
 
-    const data = await response.json();
-    return data; // این دیتا باید شامل project_id باشه
-  } catch (error) {
-    console.error('Error starting project:', error);
-    throw error;
+    headers: {
+      'Content-Type': 'application/json',
+    },
+
+    body: JSON.stringify(projectData),
+  });
+
+  if (!response.ok) {
+    throw new Error(
+      `Failed to start project: ${response.status}`
+    );
   }
+
+  return response.json();
+};
+
+
+// دریافت آدرس استریم پروژه
+export const getProjectStreamUrl = (projectId) => {
+
+  return `${BASE_URL}/projects/${encodeURIComponent(projectId)}/stream`;
+
 };
