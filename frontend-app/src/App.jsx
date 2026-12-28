@@ -13,6 +13,8 @@ import '@xyflow/react/dist/style.css';
 
 import CustomAgentNode from './CustomAgentNode';
 
+import ConflictEdge from './ConflictEdge';
+
 import { startNewProject } from './services/api';
 
 import { useSSE } from './hooks/useSSE';
@@ -22,7 +24,12 @@ import { useSSE } from './hooks/useSSE';
 const initialNodes = [
   {
     id: '1',
-    position: { x: 250, y: 50 },
+
+    position: {
+      x: 250,
+      y: 50,
+    },
+
     data: {
       label: 'گره اول',
     },
@@ -30,7 +37,12 @@ const initialNodes = [
 
   {
     id: '2',
-    position: { x: 100, y: 150 },
+
+    position: {
+      x: 100,
+      y: 150,
+    },
+
     data: {
       label: 'گره دوم',
     },
@@ -38,8 +50,13 @@ const initialNodes = [
 
   {
     id: '3',
+
     type: 'customAgent',
-    position: { x: 250, y: 250 },
+
+    position: {
+      x: 250,
+      y: 250,
+    },
 
     data: {
       label: 'ایجنت جدید',
@@ -71,13 +88,19 @@ const initialEdges = [
 ];
 
 
-// تعریف انواع گره‌ها
+// ثبت انواع گره‌ها
 const nodeTypes = {
   customAgent: CustomAgentNode,
 };
 
 
-// بازگرداندن وضعیت قبلی یال
+// ثبت کامپوننت سفارشی یال‌ها
+const edgeTypes = {
+  default: ConflictEdge,
+};
+
+
+// بازگرداندن وضعیت عادی یال
 function clearConflict(edge) {
 
   if (
@@ -102,6 +125,9 @@ function clearConflict(edge) {
 
   return {
     ...edge,
+
+    selected: false,
+
     data,
   };
 
@@ -119,7 +145,6 @@ function updateEdge(edge, event) {
   // مدیریت رویداد ازسرگیری
   if (event.type === 'RESUMED') {
 
-    // فقط تعارض مربوط به همین Snapshot پاک شود
     return current?.executionStateId === id
       ? clearConflict(edge)
       : edge;
@@ -127,7 +152,7 @@ function updateEdge(edge, event) {
   }
 
 
-  // بررسی گره مبدا و مقصد
+  // بررسی گره مبدا، مقصد و رویداد تکراری
   if (
     edge.source !== String(event.source_node) ||
     edge.target !== String(event.target_node) ||
@@ -137,9 +162,11 @@ function updateEdge(edge, event) {
   }
 
 
-  // ثبت وضعیت تعارض روی یال
+  // ثبت تعارض جدید
   return {
     ...edge,
+
+    selected: false,
 
     data: {
       ...edge.data,
@@ -173,12 +200,19 @@ function ProjectCanvas({ projectId }) {
     useEdgesState(initialEdges);
 
 
+  // تشخیص تعارض انتخاب‌شده برای پنل داوری
+  const selectedConflictEdge = edges.find(
+    (edge) =>
+      edge.selected &&
+      edge.data?.status === 'conflict'
+  ) ?? null;
+
+
   // مدیریت رویدادهای دریافتی از SSE
   const handleSSEEvent = useCallback((event) => {
 
     switch (event.type) {
 
-      // تشخیص تعارض یا ازسرگیری پروژه
       case 'ACTION_REQUIRED':
       case 'RESUMED':
 
@@ -186,19 +220,23 @@ function ProjectCanvas({ projectId }) {
 
           let changed = false;
 
-          const updatedEdges = currentEdges.map((edge) => {
+          const updatedEdges = currentEdges.map(
+            (edge) => {
 
-            const updatedEdge = updateEdge(edge, event);
+              const updatedEdge = updateEdge(
+                edge,
+                event
+              );
 
-            if (updatedEdge !== edge) {
-              changed = true;
+              if (updatedEdge !== edge) {
+                changed = true;
+              }
+
+              return updatedEdge;
+
             }
+          );
 
-            return updatedEdge;
-
-          });
-
-          // جلوگیری از رندر مجدد غیرضروری
           return changed
             ? updatedEdges
             : currentEdges;
@@ -208,7 +246,7 @@ function ProjectCanvas({ projectId }) {
         break;
 
 
-      // مدیریت پیام‌های مربوط به گره‌ها
+      // مدیریت وضعیت گره‌ها
       default:
 
         if (event.node_id == null) {
@@ -259,8 +297,15 @@ function ProjectCanvas({ projectId }) {
         {
           ...params,
 
+          animated: false,
+
           data: {
             status: 'idle',
+          },
+
+          style: {
+            stroke: '#94a3b8',
+            strokeWidth: 2,
           },
         },
         currentEdges
@@ -270,23 +315,55 @@ function ProjectCanvas({ projectId }) {
   }, [setEdges]);
 
 
-  // بررسی وضعیت یال در محیط توسعه
+  // مدیریت کلیک روی یال یا آیکون هشدار
   const handleEdgeClick = useCallback((_, edge) => {
 
     if (import.meta.env.DEV) {
 
       console.log('Selected edge:', edge);
 
-      console.log('Edge status:', edge.data?.status);
+      console.log(
+        'Edge status:',
+        edge.data?.status
+      );
 
-      console.log('Conflict data:', edge.data?.conflict);
+      console.log(
+        'Conflict data:',
+        edge.data?.conflict
+      );
 
     }
 
-  }, []);
+
+    // آماده‌سازی برای اتصال پنل داوری
+    if (edge.data?.status === 'conflict') {
+
+      if (import.meta.env.DEV) {
+
+        console.log('Conflict edge clicked:', {
+          edgeId: edge.id,
+
+          projectId,
+
+          sourceNode: edge.source,
+
+          targetNode: edge.target,
+
+          executionStateId:
+            edge.data.conflict.executionStateId,
+
+          reason: edge.data.conflict.reason,
+        });
+
+      }
+
+    }
+
+  }, [projectId]);
 
 
   return (
+
     <>
 
       {/* نمایش وضعیت اتصال به سرور */}
@@ -324,6 +401,10 @@ function ProjectCanvas({ projectId }) {
 
       {/* بوم گرافیکی */}
       <div
+        data-selected-conflict-edge={
+          selectedConflictEdge?.id
+        }
+
         style={{
           flex: 1,
           minHeight: 0,
@@ -333,11 +414,17 @@ function ProjectCanvas({ projectId }) {
         <ReactFlow
           nodes={nodes}
           edges={edges}
+
+          nodeTypes={nodeTypes}
+          edgeTypes={edgeTypes}
+
           onNodesChange={onNodesChange}
           onEdgesChange={onEdgesChange}
-          nodeTypes={nodeTypes}
+
           onConnect={onConnect}
           onEdgeClick={handleEdgeClick}
+
+          fitView
         >
 
           <Background />
@@ -348,7 +435,11 @@ function ProjectCanvas({ projectId }) {
 
       </div>
 
+
+      {/* محل اتصال Mediation Panel در هفته ششم */}
+
     </>
+
   );
 
 }
@@ -441,6 +532,7 @@ function App() {
         <button
           onClick={handleStartProject}
           disabled={isLoading}
+
           style={{
             padding: '10px 20px',
             cursor: isLoading ? 'wait' : 'pointer',
