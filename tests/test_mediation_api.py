@@ -86,7 +86,7 @@ async def api(project, monkeypatch):
             )
 
 
-# ساخت Snapshot آزمایشی
+# ساخت Snapshot آزمایشی مطابق ساختار واقعی تعارض
 async def freeze(
     pool,
     project_id,
@@ -94,19 +94,26 @@ async def freeze(
     seq=1,
 ):
 
+    # شبیه‌سازی وضعیت گراف هنگام بن‌بست
+    state = {
+        "messages": [],
+        "iteration_count": 3,
+        "max_iterations": 3,
+        "status": "human_mediation",
+        "source_node": "1",
+        "target_node": "3",
+        "stop_reason": "logical_deadlock_max_iterations",
+    }
+
+    # ذخیره Snapshot و انتشار رویداد ACTION_REQUIRED
     return await save_snapshot(
         pool,
         project_id,
         run_id,
         seq,
-        {
-            "messages": [],
-            "iteration_count": 3,
-            "status": "human_mediation",
-        },
+        state,
         workflow_id=f"mediation-{project_id}",
     )
-
 
 # 1. پروژه ناموجود
 @pytest.mark.asyncio
