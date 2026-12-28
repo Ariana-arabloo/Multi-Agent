@@ -1,13 +1,18 @@
 import { useEffect, useState } from 'react';
 
-import { getProjectStreamUrl } from '../services/api';
+import {
+  getProjectStreamUrl,
+  getProjectStatus,
+} from '../services/api';
 
 
 // بررسی معتبر بودن شناسه
 const isValidId = (value) => {
 
   if (typeof value === 'number') {
+
     return Number.isInteger(value) && value > 0;
+
   }
 
   return (
@@ -18,7 +23,7 @@ const isValidId = (value) => {
 };
 
 
-// بررسی ساختار رویدادهای دریافتی
+// اعتبارسنجی رویدادهای SSE
 const isValidEvent = (event, projectId) => {
 
   if (
@@ -65,7 +70,6 @@ const isValidEvent = (event, projectId) => {
 
     default:
 
-      // پشتیبانی از رویدادهای قبلی گره‌ها
       return (
         event.node_id != null &&
         typeof event.status === 'string'
@@ -76,11 +80,14 @@ const isValidEvent = (event, projectId) => {
 };
 
 
-// هوک مدیریت اتصال SSE
+// هوک مدیریت اتصال و بازیابی وضعیت پروژه
 export const useSSE = (projectId, onEvent) => {
 
   const [connectionStatus, setConnectionStatus] =
     useState('idle');
+
+  const [syncError, setSyncError] = useState('');
+
 
   useEffect(() => {
 
@@ -88,11 +95,95 @@ export const useSSE = (projectId, onEvent) => {
       return;
     }
 
+    let active = true;
+
+    let controller = null;
+
+    let hasConnected = false;
+
+
+    // دریافت وضعیت ذخیره‌شده پروژه
+    const syncProjectStatus = async () => {
+
+      // لغو درخواست قبلی
+      controller?.abort();
+
+      const requestController = new AbortController();
+
+      controller = requestController;
+
+      try {
+
+        const result = await getProjectStatus(
+          projectId,
+          requestController.signal
+        );
+
+        if (
+          !active ||
+          requestController.signal.aborted
+        ) {
+          return;
+        }
+
+        // جلوگیری از دریافت اطلاعات پروژه دیگر
+        if (
+          String(result.project_id) !== String(projectId)
+        ) {
+          return;
+        }
+
+        setSyncError('');
+
+        onEvent({
+          type: 'PROJECT_STATE',
+          project_id: result.project_id,
+          status: result.status,
+          conflict: result.conflict ?? null,
+        });
+
+      } catch (error) {
+
+        if (
+          error.name === 'AbortError' ||
+          !active
+        ) {
+          return;
+        }
+
+        if (error.status === 404) {
+
+          setSyncError('پروژه موردنظر پیدا نشد.');
+
+        } else {
+
+          setSyncError(
+            'بازیابی وضعیت پروژه با مشکل مواجه شد.'
+          );
+
+        }
+
+      }
+
+    };
+
+
+    // ایجاد اتصال SSE
     const eventSource = new EventSource(
       getProjectStreamUrl(projectId)
     );
 
-    let active = true;
+
+    // بازیابی وضعیت حتی اگر اتصال SSE با تأخیر برقرار شود
+    const initialSyncTimer = setTimeout(() => {
+
+      if (active && !hasConnected) {
+
+        void syncProjectStatus();
+
+      }
+
+    }, 1500);
 
 
     // اتصال موفق به سرور
@@ -105,7 +196,7 @@ export const useSSE = (projectId, onEvent) => {
     };
 
 
-    // دریافت رویدادهای بک‌اند
+    // دریافت پیام‌های SSE
     eventSource.onmessage = (message) => {
 
       if (!active) return;
@@ -124,7 +215,6 @@ export const useSSE = (projectId, onEvent) => {
 
       }
 
-      // بررسی اعتبار رویداد
       if (!isValidEvent(event, projectId)) {
 
         console.warn('Invalid or unrelated SSE event');
@@ -133,14 +223,35 @@ export const useSSE = (projectId, onEvent) => {
 
       }
 
-      // پیام اولیه اتصال
+
+      // همگام‌سازی پس از اتصال اولیه یا اتصال مجدد
       if (event.type === 'CONNECTED') {
 
+        hasConnected = true;
+
+        clearTimeout(initialSyncTimer);
+
         setConnectionStatus('connected');
+
+        void syncProjectStatus();
 
         return;
 
       }
+
+
+      // جلوگیری از بازنویسی رویداد جدید با پاسخ قدیمی API
+      if (
+        event.type === 'ACTION_REQUIRED' ||
+        event.type === 'RESUMED'
+      ) {
+
+        controller?.abort();
+
+        setSyncError('');
+
+      }
+
 
       // نمایش رویدادها در محیط توسعه
       if (import.meta.env.DEV) {
@@ -149,7 +260,8 @@ export const useSSE = (projectId, onEvent) => {
 
       }
 
-      // تحویل رویداد به کامپوننت
+
+      // انتقال رویداد به کامپوننت
       onEvent(event);
 
     };
@@ -169,10 +281,14 @@ export const useSSE = (projectId, onEvent) => {
     };
 
 
-    // پاک‌سازی اتصال قبلی
+    // پاک‌سازی اتصال و درخواست‌های قبلی
     return () => {
 
       active = false;
+
+      clearTimeout(initialSyncTimer);
+
+      controller?.abort();
 
       eventSource.close();
 
@@ -182,9 +298,13 @@ export const useSSE = (projectId, onEvent) => {
 
 
   return {
+
     connectionStatus: projectId
       ? connectionStatus
       : 'idle',
+
+    syncError,
+
   };
 
 };

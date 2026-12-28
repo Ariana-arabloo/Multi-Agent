@@ -9,6 +9,7 @@ export const BASE_URL = (
 export const startNewProject = async (projectData = {}) => {
 
   const response = await fetch(`${BASE_URL}/projects`, {
+
     method: 'POST',
 
     headers: {
@@ -16,15 +17,53 @@ export const startNewProject = async (projectData = {}) => {
     },
 
     body: JSON.stringify(projectData),
+
   });
 
   if (!response.ok) {
+
     throw new Error(
       `Failed to start project: ${response.status}`
     );
+
   }
 
   return response.json();
+
+};
+
+
+// دریافت آخرین وضعیت پروژه از دیتابیس
+export const getProjectStatus = async (
+  projectId,
+  signal
+) => {
+
+  const response = await fetch(
+    `${BASE_URL}/projects/${encodeURIComponent(projectId)}/status`,
+    {
+      method: 'GET',
+
+      cache: 'no-store',
+
+      signal,
+    }
+  );
+
+  if (!response.ok) {
+
+    const error = new Error(
+      `Failed to load project status: ${response.status}`
+    );
+
+    error.status = response.status;
+
+    throw error;
+
+  }
+
+  return response.json();
+
 };
 
 
