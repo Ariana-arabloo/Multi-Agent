@@ -27,11 +27,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 COMPOSE_FILE = ROOT / "tests" / "compose.recovery.yml"
 
+# ترتیب Activityهای مورد انتظار در هر چرخه فریز
 EXPECTED_ACTIVITIES = [
     "run_graph_activity",
     "save_freeze",
+    "summarize_freeze",
 ]
-
 
 # اجرای دستورات Docker
 def docker(*args, timeout=120):
@@ -490,12 +491,11 @@ async def test_crash_recovery():
                 == decision
             )
 
+                        # بررسی ترتیب Activityها بعد از Resume و فریز مجدد
             assert await scheduled_activities(first) == [
-                "run_graph_activity",
-                "save_freeze",
+                *EXPECTED_ACTIVITIES,
                 "set_project_status",
-                "run_graph_activity",
-                "save_freeze",
+                *EXPECTED_ACTIVITIES,
             ]
 
             print("PASS: Human signal received.")
