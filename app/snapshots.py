@@ -103,7 +103,8 @@ async def insert_snapshot(
         WHERE project_id = $1
           AND workflow_run_id = $2
           AND freeze_seq = $3
-          AND state_data = $4::jsonb
+          AND (state_data - 'conflict_summary') =
+              ($4::jsonb - 'conflict_summary')
         """,
         project_id,
         workflow_run_id,
@@ -135,6 +136,8 @@ async def save_snapshot(
         **state,
         "status": WAITING_FOR_HUMAN,
     }
+    # جلوگیری از انتقال خلاصه فریز قبلی
+    freeze_state.pop("conflict_summary", None)
 
     # دریافت اطلاعات گره‌های درگیر تعارض
     source_node = freeze_state.get("source_node")

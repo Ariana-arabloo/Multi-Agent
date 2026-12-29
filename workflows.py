@@ -2,7 +2,10 @@ from datetime import timedelta
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
-from temporalio.exceptions import ApplicationError
+from temporalio.exceptions import (
+    ApplicationError,
+    ActivityError,
+)
 
 with workflow.unsafe.imports_passed_through():
     from mediation import normalize_decision
@@ -51,7 +54,7 @@ class AgenticWorkflow:
             self.mediation_decision = None
             self.phase = "Saving"
 
-            # ذخیره چک‌پوینت در PostgreSQL
+                      # ذخیره چک‌پوینت در PostgreSQL
             self.snapshot_id = await workflow.execute_activity(
                 "save_freeze",
                 args=[
@@ -65,13 +68,38 @@ class AgenticWorkflow:
                 retry_policy=RETRY_POLICY,
             )
 
+            # خلاصه‌سازی خودکار تعارض
+            if workflow.patched("summarize-freeze-v1"):
+
+                try:
+
+                    await workflow.execute_activity(
+                        "summarize_freeze",
+                        args=[self.snapshot_id],
+                        start_to_close_timeout=timedelta(
+                            seconds=12
+                        ),
+                        schedule_to_close_timeout=timedelta(
+                            seconds=15
+                        ),
+                        retry_policy=RetryPolicy(
+                            maximum_attempts=1
+                        ),
+                    )
+
+                except ActivityError:
+
+                    workflow.logger.warning(
+                        "Conflict summary failed for snapshot %s",
+                        self.snapshot_id,
+                    )
+
             self.phase = "Waiting_for_Human"
 
             # فریز شدن تا دریافت تصمیم انسان
             await workflow.wait_condition(
                 lambda: self.mediation_decision is not None
             )
-
             self.phase = "Resuming"
 
             # تغییر وضعیت پروژه بعد از دریافت تصمیم

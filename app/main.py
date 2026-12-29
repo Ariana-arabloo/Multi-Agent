@@ -22,7 +22,17 @@ from temporalio.client import Client
 
 from app.events import event_manager
 
-from app.schemas import ProjectCreate
+from app.schemas import (
+    ProjectCreate,
+    ConflictSummaryResponse,
+)
+
+from schemas import ConflictSummarySchema
+
+from pydantic import ValidationError
+from app.core.conflict_summarizer import (
+    fallback_summary,
+)
 
 from app.repositories.projects import WAITING_FOR_HUMAN
 
@@ -340,6 +350,168 @@ async def get_project_status(
         "status": row["status"],
         "conflict": conflict,
     }
+
+
+
+# دریافت خلاصه تعارض فعال پروژه
+@app.get(
+    "/api/v1/projects/{project_id}/conflict-summary",
+    response_model=ConflictSummaryResponse,
+    tags=["Mediation"],
+    summary="Get active conflict summary",
+    responses={
+        202: {
+            "model": ConflictSummaryResponse,
+            "description": "Conflict summary is being prepared",
+        },
+        404: {
+            "description": "No active conflict found",
+        },
+        503: {
+            "description": "Database connection is unavailable",
+        },
+    },
+)
+async def get_conflict_summary(
+    project_id: int,
+    request: Request,
+    response: Response,
+    include_logs: bool = False,
+):
+
+    # استفاده از Connection Pool موجود
+    pool = get_pool(request)
+
+    # جلوگیری از نمایش اطلاعات قدیمی در مرورگر
+    response.headers["Cache-Control"] = "no-store"
+
+    # دریافت آخرین Snapshot پروژه با یک Query
+    row = await pool.fetchrow(
+        """
+        SELECT
+            p.id AS project_id,
+            p.paused_at,
+
+            snapshot.id AS execution_state_id,
+
+            snapshot.state_data ->> 'source_node'
+                AS source_node,
+
+            snapshot.state_data ->> 'target_node'
+                AS target_node,
+
+            snapshot.state_data ->> 'stop_reason'
+                AS stop_reason,
+
+            snapshot.state_data ->> 'iteration_count'
+                AS iteration_count,
+
+            snapshot.state_data ->> 'conflict_summary'
+                AS conflict_summary
+
+        FROM projects p
+
+        JOIN LATERAL (
+            SELECT
+                s.id,
+                s.state_data
+            FROM execution_states s
+            WHERE s.project_id = p.id
+              AND s.workflow_run_id IS NOT NULL
+            ORDER BY s.id DESC
+            LIMIT 1
+        ) AS snapshot ON TRUE
+
+        WHERE p.id = $1
+          AND p.status = $2
+          AND p.paused_at IS NOT NULL
+          AND snapshot.state_data ->> 'status' = $2
+        """,
+        project_id,
+        WAITING_FOR_HUMAN,
+    )
+
+    # بررسی وجود تعارض فعال
+    if (
+        row is None
+        or not (row["source_node"] or "").strip()
+        or not (row["target_node"] or "").strip()
+    ):
+
+        raise HTTPException(
+            status_code=404,
+            detail="No active conflict found",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    # آماده‌سازی اطلاعات خلاصه برای نمایش اختیاری
+    logs = []
+
+    if include_logs:
+
+        iteration_count = row["iteration_count"]
+
+        if iteration_count and iteration_count.isdigit():
+
+            logs.append(
+                f"تعداد چرخه‌های بررسی: {iteration_count}"
+            )
+
+        if (
+            row["stop_reason"]
+            == "logical_deadlock_max_iterations"
+        ):
+
+            logs.append(
+                "فرایند به دلیل رسیدن به حداکثر تعداد تلاش متوقف شده است."
+            )
+
+    # دریافت خلاصه کش‌شده
+    cached_summary = row["conflict_summary"]
+
+    # فریز انجام شده ولی خلاصه هنوز آماده نیست
+    if cached_summary is None:
+
+        response.status_code = status.HTTP_202_ACCEPTED
+
+        response.headers["Retry-After"] = "2"
+
+        summary = None
+
+        summary_status = "pending"
+
+    else:
+
+        # اعتبارسنجی خلاصه ذخیره‌شده
+        try:
+
+            summary = ConflictSummarySchema.model_validate_json(
+                cached_summary
+            )
+
+        except ValidationError:
+
+            logger.warning(
+                "Invalid cached conflict summary for snapshot %s",
+                row["execution_state_id"],
+            )
+
+            summary = fallback_summary()
+
+        summary_status = "ready"
+
+    # ساخت پاسخ استاندارد API
+    return ConflictSummaryResponse(
+        project_id=row["project_id"],
+        execution_state_id=row["execution_state_id"],
+        source_node=row["source_node"],
+        target_node=row["target_node"],
+        paused_at=row["paused_at"],
+        summary_status=summary_status,
+        conflict_summary=summary,
+        logs=logs,
+    )
+
 
 
 # استریم رویدادهای پروژه

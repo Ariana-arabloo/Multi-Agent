@@ -1,6 +1,6 @@
 import asyncpg
 import httpx
-
+import json
 from temporalio import activity
 
 from langchain_core.messages import (
@@ -20,6 +20,9 @@ from app.snapshots import (
 )
 
 from app.repositories.projects import WAITING_FOR_HUMAN
+from app.core.conflict_summarizer import (
+    summarize_conflict,
+)
 
 
 # فراخوانی مدل زبانی از طریق LiteLLM
@@ -151,7 +154,50 @@ class SnapshotActivities:
             state,
             workflow_id=workflow_id,
         )
+        # خلاصه‌سازی خودکار تعارض پس از ذخیره فریز
+    @activity.defn(name="summarize_freeze")
+    async def summarize_freeze(
+        self,
+        snapshot_id: int,
+    ) -> None:
 
+        # دریافت پیام‌ها در صورت نبود خلاصه قبلی
+        messages = await self.pool.fetchval(
+            """
+            SELECT state_data->'messages'
+            FROM execution_states
+            WHERE id = $1
+              AND NOT (state_data ? 'conflict_summary')
+            """,
+            snapshot_id,
+        )
+
+        # جلوگیری از فراخوانی مجدد مدل
+        if messages is None:
+            return
+
+        # اجرای سرویس خلاصه‌سازی
+        summary = await summarize_conflict(
+            {
+                "messages": json.loads(messages)
+            }
+        )
+
+        # ذخیره خلاصه در JSONB با حفظ اطلاعات قبلی
+        await self.pool.execute(
+            """
+            UPDATE execution_states
+            SET state_data = jsonb_set(
+                state_data,
+                '{conflict_summary}',
+                $2::jsonb
+            )
+            WHERE id = $1
+              AND NOT (state_data ? 'conflict_summary')
+            """,
+            snapshot_id,
+            summary.model_dump_json(),
+        )
     # تغییر وضعیت پروژه و انتشار رویداد ازسرگیری
     @activity.defn(name="set_project_status")
     async def set_project_status(

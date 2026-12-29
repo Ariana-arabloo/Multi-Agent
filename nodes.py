@@ -21,8 +21,11 @@ def developer_node(state: AgentState):
 
     return {
         "messages": [
-            AIMessage(content="Code has been written.")
-        ],
+        AIMessage(
+        content="Code has been written.",
+        name="developer",
+    )
+],
         "history": ["developer"],
         "variables": {
             **state.get("variables", {}),
@@ -108,8 +111,11 @@ def tester_node(state: AgentState, *, llm=demo_review):
 
     update = {
         "messages": [
-            AIMessage(content=result.feedback)
-        ],
+    AIMessage(
+        content=result.feedback,
+        name="tester",
+    )
+],
         "is_approved": is_approved,
         "iteration_count": new_count,
         "history": ["tester"],

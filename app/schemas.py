@@ -1,9 +1,18 @@
+from datetime import datetime
 from enum import Enum
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    model_validator,
+)
+
+from schemas import ConflictSummarySchema
 
 
+# مدل ایجاد پروژه
 class ProjectCreate(BaseModel):
 
     name: str = Field(
@@ -69,6 +78,7 @@ class MediationRequest(BaseModel):
             self.target_agent is not None
             and self.action != MediationAction.FORCE_AGENT
         ):
+
             raise ValueError(
                 "target_agent is only valid for force_agent"
             )
@@ -86,3 +96,34 @@ class MediationResponse(BaseModel):
     intervention_id: int = Field(gt=0)
 
     status: Literal["accepted"] = "accepted"
+
+
+# پاسخ استاندارد دریافت خلاصه تعارض
+class ConflictSummaryResponse(BaseModel):
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+
+    # شناسه پروژه
+    project_id: int = Field(gt=0)
+
+    # شناسه چک‌پوینت فریز شده
+    execution_state_id: int = Field(gt=0)
+
+    # شناسه گره‌های درگیر تعارض
+    source_node: str = Field(min_length=1)
+
+    target_node: str = Field(min_length=1)
+
+    # زمان توقف پروژه
+    paused_at: datetime
+
+    # وضعیت آماده بودن خلاصه
+    summary_status: Literal["ready", "pending"]
+
+    # خلاصه ذخیره‌شده تعارض
+    conflict_summary: ConflictSummarySchema | None = None
+
+    # اطلاعات خلاصه برای نمایش اختیاری
+    logs: list[str] = Field(default_factory=list)

@@ -134,6 +134,7 @@ async def main():
                 call_litellm_activity,
                 run_graph_activity,
                 activities.save_freeze,
+                activities.summarize_freeze,
                 activities.set_project_status,
             ],
 
