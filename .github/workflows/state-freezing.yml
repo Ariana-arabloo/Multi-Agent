@@ -118,7 +118,7 @@ jobs:
           poetry run python -m alembic upgrade head
           poetry run python -m alembic current
 
-            - name: Run State Freezing and Human Mediation tests
+      - name: Run State Freezing and Human Mediation tests
         run: |
           poetry run python -m pytest \
             tests/test_snapshot.py \
@@ -177,10 +177,10 @@ jobs:
           print(summary)
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as file:
-              file.write(summary.replace("\n          ", "\n"))
+              file.write(summary)
 
           if passed < 76 or failed or errors or skipped:
-             raise SystemExit("Required tests did not all pass.")
+              raise SystemExit("Required tests did not all pass.")
 
           print("PASS: All State Freezing and Human Mediation tests passed.")
           PY
