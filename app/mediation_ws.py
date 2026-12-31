@@ -13,6 +13,8 @@ from starlette.websockets import WebSocketState
 
 from app.repositories.projects import WAITING_FOR_HUMAN
 
+from app.mediation_socket import MediationEvent
+
 
 logger = logging.getLogger(__name__)
 
@@ -20,21 +22,29 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-# فاصله زمانی بررسی مجدد وضعیت پروژه
 CHECK_INTERVAL = 10
 
 
-# دریافت آخرین فریز فعال پروژه
-ACTIVE_FREEZE = """
-SELECT latest.id
+# دریافت وضعیت فریز و تصمیم ثبت‌شده
+MEDIATION_STATE = """
+SELECT
+    s.id,
+    s.ready,
+    h.status,
+    h.decision->>'action' AS action,
+    h.decided_by,
 
-FROM projects AS p
+    (
+        p.status = $2
+        AND s.phase = $2
+        AND latest.id = s.id
+    ) AS active
+
+FROM projects p
 
 JOIN LATERAL (
 
-    SELECT
-        id,
-        state_data ->> 'status' AS phase
+    SELECT id
 
     FROM execution_states
 
@@ -45,73 +55,139 @@ JOIN LATERAL (
 
     LIMIT 1
 
-) AS latest ON TRUE
+) latest ON TRUE
+
+JOIN LATERAL (
+
+    SELECT
+        id,
+
+        state_data->>'status' AS phase,
+
+        jsonb_typeof(
+            state_data->'conflict_summary'
+        ) = 'object' AS ready
+
+    FROM execution_states
+
+    WHERE project_id = p.id
+      AND id = COALESCE(
+          $3::integer,
+          latest.id
+      )
+
+) s ON TRUE
+
+LEFT JOIN human_interventions h
+    ON h.execution_state_id = s.id
 
 WHERE p.id = $1
-
-  AND p.status = $2
-
-  AND latest.phase = $2
-
-  AND NOT EXISTS (
-
-      SELECT 1
-
-      FROM human_interventions
-
-      WHERE execution_state_id = latest.id
-
-        AND ($3 OR status = 'sent')
-
-  )
 """
 
 
-# بررسی وجود داوری فعال
-async def active_freeze(
+# دریافت وضعیت داوری از PostgreSQL
+async def read_state(
     pool,
     project_id: int,
-    joining: bool = False,
-) -> int | None:
+    snapshot_id: int | None = None,
+):
 
-    # جلوگیری از شناسه نامعتبر
     if not 0 < project_id <= 2147483647:
         return None
 
-    # محدود کردن زمان انتظار برای دیتابیس
     async with asyncio.timeout(5):
 
-        return await pool.fetchval(
-            ACTIVE_FREEZE,
+        return await pool.fetchrow(
+            MEDIATION_STATE,
             project_id,
             WAITING_FOR_HUMAN,
-            joining,
+            snapshot_id,
         )
 
 
-# بستن امن اتصال WebSocket
-async def close_socket(
-    ws: WebSocket,
-    code: int,
-    reason: str,
-) -> None:
+# مدیریت پیام‌های هر اتصال و جلوگیری از ارسال تکراری
+class MediationPanel:
 
-    if ws.application_state == WebSocketState.CONNECTED:
+    def __init__(
+        self,
+        ws: WebSocket,
+    ):
 
-        with suppress(
-            WebSocketDisconnect,
-            RuntimeError,
-            OSError,
-            TimeoutError,
-        ):
+        self.ws = ws
+
+        self.lock = asyncio.Lock()
+
+        self.alerted = False
+
+        self.resolved = False
+
+    # ارسال پیام به کاربر
+    async def send_json(
+        self,
+        payload: dict,
+    ) -> None:
+
+        async with self.lock:
+
+            if self.resolved:
+                return
+
+            if (
+                self.ws.application_state
+                != WebSocketState.CONNECTED
+            ):
+                return
+
+            alert = (
+                payload["type"] == "MEDIATION_ALERT"
+            )
+
+            # جلوگیری از ارسال تکراری هشدار
+            if alert and self.alerted:
+                return
 
             await asyncio.wait_for(
-                ws.close(
-                    code=code,
-                    reason=reason,
-                ),
+                self.ws.send_json(payload),
                 timeout=2,
             )
+
+            if alert:
+
+                self.alerted = True
+
+            else:
+
+                self.resolved = True
+
+    # بستن امن اتصال
+    async def close(
+        self,
+        code: int = 1000,
+        reason: str = "",
+    ) -> None:
+
+        async with self.lock:
+
+            if (
+                self.ws.application_state
+                != WebSocketState.CONNECTED
+            ):
+                return
+
+            with suppress(
+                WebSocketDisconnect,
+                RuntimeError,
+                OSError,
+                TimeoutError,
+            ):
+
+                await asyncio.wait_for(
+                    self.ws.close(
+                        code=1000 if self.resolved else code,
+                        reason="" if self.resolved else reason,
+                    ),
+                    timeout=2,
+                )
 
 
 # مسیر اختصاصی WebSocket پنل داوری
@@ -125,33 +201,29 @@ async def mediation_socket(
 
     state = ws.app.state
 
-    # استفاده از Pool دیتابیس موجود
     pool = getattr(
         state,
         "mediation_pool",
         None,
     )
 
-    # استفاده از ConnectionManager زیرتسک اول
     manager = getattr(
         state,
         "mediation_manager",
         None,
     )
 
-    registered = False
+    panel = MediationPanel(ws)
 
-    freeze_id = None
+    snapshot_id = None
 
     try:
 
-        # بررسی آماده بودن سرویس‌های موردنیاز
         if pool is None or manager is None:
 
             await ws.accept()
 
-            await close_socket(
-                ws,
+            await panel.close(
                 1011,
                 "Mediation unavailable",
             )
@@ -159,61 +231,102 @@ async def mediation_socket(
             return
 
         # بررسی وضعیت پروژه هنگام Handshake
-        freeze_id = await active_freeze(
+        row = await read_state(
             pool,
             project_id,
-            joining=True,
         )
 
-        # پذیرش اتصال برای ارسال کد استاندارد Close
         await ws.accept()
 
-        # جلوگیری از نگهداری اتصال بدون داوری فعال
-        if freeze_id is None:
+        # جلوگیری از اتصال بدون داوری فعال
+        if (
+            row is None
+            or not row["active"]
+            or row["status"] is not None
+        ):
 
-            await close_socket(
-                ws,
+            await panel.close(
                 4000,
                 "No active mediation",
             )
 
             return
 
-        # ثبت اتصال در ConnectionManager
+        snapshot_id = row["id"]
+
+        # ثبت اتصال و فعال شدن Listener
         await manager.connect(
             project_id,
-            freeze_id,
-            ws,
+            snapshot_id,
+            panel,
         )
 
-        registered = True
-
-        # بررسی وضعیت بعد از آماده شدن Redis
-        # و ادامه بررسی در طول نشست فعال
+        # بررسی مجدد بعد از آماده شدن Redis
         while (
             ws.application_state
             == WebSocketState.CONNECTED
         ):
 
-            current_freeze = await active_freeze(
+            row = await read_state(
                 pool,
                 project_id,
+                snapshot_id,
             )
 
-            # پایان داوری یا تغییر فریز
-            if current_freeze != freeze_id:
+            # بازیابی پیام پایان داوری در صورت از دست رفتن رویداد Redis
+            if row and row["status"] == "sent":
 
-                await close_socket(
-                    ws,
+                event = MediationEvent(
+                    type="CONFLICT_RESOLVED",
+                    project_id=project_id,
+                    execution_state_id=snapshot_id,
+                    decision_type=row["action"],
+                    decided_by=row["decided_by"],
+                )
+
+                await panel.send_json(
+                    event.model_dump(
+                        exclude_none=True
+                    )
+                )
+
+                await panel.close(
+                    1000,
+                )
+
+                return
+
+            # پایان فریز یا تغییر وضعیت پروژه
+            if row is None or not row["active"]:
+
+                await panel.close(
                     4000,
                     "No active mediation",
                 )
 
                 return
 
+            # ارسال هشدار به کاربری که دیرتر متصل شده
+            if (
+                row["ready"]
+                and row["status"] is None
+                and not panel.alerted
+            ):
+
+                event = MediationEvent(
+                    type="MEDIATION_ALERT",
+                    project_id=project_id,
+                    execution_state_id=snapshot_id,
+                )
+
+                await panel.send_json(
+                    event.model_dump(
+                        exclude_none=True
+                    )
+                )
+
             try:
 
-                # انتظار برای قطع اتصال کاربر
                 # Ping/Pong توسط Uvicorn مدیریت می‌شود
                 message = await asyncio.wait_for(
                     ws.receive(),
@@ -222,17 +335,14 @@ async def mediation_socket(
 
             except TimeoutError:
 
-                # بررسی مجدد وضعیت پروژه
                 continue
 
-            # خروج کاربر از پنل
             if message["type"] == "websocket.disconnect":
 
                 return
 
-            # جلوگیری از پیام‌های پشتیبانی‌نشده
-            await close_socket(
-                ws,
+            # پیام‌های پشتیبانی‌نشده کاربر
+            await panel.close(
                 1008,
                 "Unexpected client message",
             )
@@ -253,7 +363,6 @@ async def mediation_socket(
             project_id,
         )
 
-        # مدیریت خطا قبل از پذیرش اتصال
         if ws.application_state == WebSocketState.CONNECTING:
 
             with suppress(
@@ -264,19 +373,18 @@ async def mediation_socket(
 
                 await ws.accept()
 
-        await close_socket(
-            ws,
+        await panel.close(
             1011,
             "Mediation unavailable",
         )
 
     finally:
 
-        # پاک‌سازی اتصال برای جلوگیری از Memory Leak
-        if registered:
+        # پاک‌سازی اتصال
+        if snapshot_id is not None:
 
             await manager.disconnect(
                 project_id,
-                freeze_id,
-                ws,
+                snapshot_id,
+                panel,
             )

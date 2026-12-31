@@ -5,12 +5,9 @@ import os
 
 from contextlib import asynccontextmanager, suppress
 
-from redis.asyncio import Redis
-
-from app.mediation_socket import MediationConnectionManager
-from app.events import event_manager, CHANNEL
-
 import asyncpg
+
+from redis.asyncio import Redis
 
 from fastapi import (
     APIRouter,
@@ -22,6 +19,13 @@ from fastapi import (
 
 from temporalio.client import Client
 
+from app.events import event_manager, CHANNEL
+
+from app.mediation_socket import (
+    MediationConnectionManager,
+    MediationEvent,
+)
+
 from app.repositories.projects import WAITING_FOR_HUMAN
 
 from app.schemas import (
@@ -30,6 +34,7 @@ from app.schemas import (
 )
 
 from mediation import normalize_decision
+
 from workflows import AgenticWorkflow
 
 
@@ -42,12 +47,28 @@ router = APIRouter(
 )
 
 
+# دریافت شناسه کاربر از اطلاعات احراز هویت
+def actor_id(request: Request) -> str | None:
+
+    value = getattr(
+        request.state,
+        "user_id",
+        None,
+    )
+
+    if value is None:
+        return None
+
+    return str(value)
+
+
 # ثبت تصمیم انسان در دیتابیس
 async def record_decision(
     pool,
     project_id,
     decision,
     expected_id,
+    decided_by=None,
 ):
 
     async with pool.acquire() as conn:
@@ -123,13 +144,14 @@ async def record_decision(
                     detail="This freeze is out of date",
                 )
 
-            # ثبت تصمیم انسان
+            # ثبت تصمیم و شناسه تصمیم‌گیرنده
             intervention_id = await conn.fetchval(
                 """
                 INSERT INTO human_interventions (
                     project_id,
                     execution_state_id,
                     decision,
+                    decided_by,
                     status,
                     created_at,
                     next_attempt_at
@@ -138,6 +160,7 @@ async def record_decision(
                     $1,
                     $2,
                     $3::jsonb,
+                    $4,
                     'pending',
                     NOW() AT TIME ZONE 'UTC',
                     NOW()
@@ -152,6 +175,7 @@ async def record_decision(
                     decision,
                     ensure_ascii=False,
                 ),
+                decided_by,
             )
 
             if intervention_id is None:
@@ -191,7 +215,7 @@ async def mediate(
             detail="Project not found",
         )
 
-    # اعتبارسنجی تصمیم با منطق ساب‌تسک دوم
+    # اعتبارسنجی تصمیم
     try:
 
         decision = normalize_decision(
@@ -217,34 +241,75 @@ async def mediate(
             detail="Mediation database is not configured",
         )
 
-    # ثبت پایدار تصمیم
+    # ثبت پایدار تصمیم انسان
     result = await record_decision(
         state.mediation_pool,
         project_id,
         decision,
         x_execution_state_id,
+        actor_id(request),
     )
 
-    # اطلاع به پردازش پس‌زمینه برای ارسال Signal
+    # اطلاع به پردازش پس‌زمینه
     state.mediation_wake.set()
 
     return result
 
 
+# انتشار پیام پایان داوری
+async def publish_resolved(
+    manager,
+    row,
+    decision,
+):
+
+    try:
+
+        async with asyncio.timeout(2):
+
+            await manager.publish(
+                MediationEvent(
+                    type="CONFLICT_RESOLVED",
+                    project_id=row["project_id"],
+                    execution_state_id=row["execution_state_id"],
+                    decision_type=decision["action"],
+                    decided_by=row["decided_by"],
+                )
+            )
+
+    except Exception:
+
+        # خطای Redis نباید باعث ارسال مجدد Signal شود
+        logger.exception(
+            "Signal sent but Redis publish failed for intervention %s",
+            row["id"],
+        )
+
+
 # ارسال یک تصمیم ثبت‌شده به Temporal
-async def deliver_one(pool, client):
+async def deliver_one(
+    pool,
+    client,
+    manager=None,
+):
 
     # رزرو یک تصمیم برای ارسال
     row = await pool.fetchrow(
         """
         WITH candidate AS (
+
             SELECT id
+
             FROM human_interventions
+
             WHERE status = 'pending'
               AND execution_state_id IS NOT NULL
               AND next_attempt_at <= NOW()
+
             ORDER BY next_attempt_at, id
+
             LIMIT 1
+
             FOR UPDATE SKIP LOCKED
         )
 
@@ -263,7 +328,10 @@ async def deliver_one(pool, client):
 
         RETURNING
             h.id,
+            h.project_id,
+            h.execution_state_id,
             h.decision,
+            h.decided_by,
             h.attempts,
             s.workflow_id,
             s.workflow_run_id,
@@ -286,7 +354,7 @@ async def deliver_one(pool, client):
             row["decision"]
         )
 
-        # ارسال Signal ساب‌تسک دوم
+        # ارسال Signal به Temporal
         await asyncio.wait_for(
             handle.signal(
                 AgenticWorkflow.submit_mediation,
@@ -308,25 +376,42 @@ async def deliver_one(pool, client):
     else:
 
         # ثبت موفقیت ارسال Signal
-        await pool.execute(
+        updated_id = await pool.fetchval(
             """
             UPDATE human_interventions
+
             SET
                 status = 'sent',
                 next_attempt_at = NULL
+
             WHERE id = $1
               AND status = 'pending'
               AND attempts = $2
+
+            RETURNING id
             """,
             row["id"],
             row["attempts"],
         )
 
+        # انتشار پیام فقط بعد از ارسال موفق Signal
+        if updated_id is not None and manager is not None:
+
+            await publish_resolved(
+                manager,
+                row,
+                decision,
+            )
+
     return True
 
 
 # مدیریت ارسال تصمیم‌ها در پس‌زمینه
-async def dispatch(pool, wake):
+async def dispatch(
+    pool,
+    wake,
+    manager,
+):
 
     client = None
 
@@ -348,7 +433,11 @@ async def dispatch(pool, wake):
                     timeout=5,
                 )
 
-            if await deliver_one(pool, client):
+            if await deliver_one(
+                pool,
+                client,
+                manager,
+            ):
                 continue
 
         except Exception:
@@ -380,27 +469,22 @@ async def mediation_lifespan(app: FastAPI):
         "redis://127.0.0.1:6379/0",
     )
 
-    # ایجاد Redis Client
     async with Redis.from_url(redis_url) as redis:
 
-        # ایجاد مدیر اتصال‌های WebSocket داوری
         manager = MediationConnectionManager(
             redis
         )
 
-        # دسترسی به Manager در مسیرهای FastAPI
         app.state.mediation_manager = manager
 
         try:
 
-            # اجرای Lifespan قبلی دیتابیس و SSE
             async with _database_lifespan(app):
 
                 yield
 
         finally:
 
-            # پاک‌سازی اتصال‌ها و Listenerهای Redis
             await manager.aclose()
 
 
@@ -411,10 +495,11 @@ async def _database_lifespan(app: FastAPI):
     database_url = os.getenv("DATABASE_URL")
 
     if not database_url:
+
         yield
+
         return
 
-    # ایجاد Pool دیتابیس
     async with asyncpg.create_pool(
         database_url,
         min_size=1,
@@ -422,9 +507,10 @@ async def _database_lifespan(app: FastAPI):
     ) as pool:
 
         app.state.mediation_pool = pool
+
         app.state.mediation_wake = asyncio.Event()
 
-        # اتصال اختصاصی برای دریافت رویدادهای PostgreSQL
+        # اتصال اختصاصی دریافت رویدادهای SSE
         listener = await asyncpg.connect(database_url)
 
         try:
@@ -436,30 +522,29 @@ async def _database_lifespan(app: FastAPI):
 
             logger.info("SSE Listener started")
 
-            # اجرای پردازش پس‌زمینه داوری
+            # اجرای Dispatcher با ConnectionManager موجود
             task = asyncio.create_task(
                 dispatch(
                     pool,
                     app.state.mediation_wake,
+                    app.state.mediation_manager,
                 )
             )
 
             try:
 
-                # فعال نگه داشتن اتصال‌ها در طول اجرای برنامه
                 yield
 
             finally:
 
-                # توقف پردازش پس‌زمینه
                 task.cancel()
 
                 with suppress(asyncio.CancelledError):
+
                     await task
 
         finally:
 
-            # بستن اتصال Listener هنگام توقف برنامه
             await listener.close()
 
             app.state.mediation_pool = None

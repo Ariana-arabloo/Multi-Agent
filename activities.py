@@ -1,6 +1,13 @@
+import asyncio
+import json
+import logging
+import os
+
 import asyncpg
 import httpx
-import json
+
+from redis.asyncio import Redis
+
 from temporalio import activity
 
 from langchain_core.messages import (
@@ -14,15 +21,62 @@ from mediation import resume_fields
 
 from app.events import publish_event
 
+from app.mediation_socket import (
+    MediationConnectionManager,
+    MediationEvent,
+)
+
 from app.snapshots import (
     save_snapshot,
     serialize_state,
 )
 
 from app.repositories.projects import WAITING_FOR_HUMAN
+
 from app.core.conflict_summarizer import (
     summarize_conflict,
 )
+
+
+logger = logging.getLogger(__name__)
+
+
+# انتشار هشدار آماده شدن خلاصه داوری
+async def publish_mediation_alert(
+    project_id: int,
+    snapshot_id: int,
+) -> None:
+
+    redis_url = os.getenv(
+        "REDIS_URL",
+        "redis://127.0.0.1:6379/0",
+    )
+
+    try:
+
+        async with asyncio.timeout(2):
+
+            async with Redis.from_url(redis_url) as redis:
+
+                manager = MediationConnectionManager(
+                    redis
+                )
+
+                await manager.publish(
+                    MediationEvent(
+                        type="MEDIATION_ALERT",
+                        project_id=project_id,
+                        execution_state_id=snapshot_id,
+                    )
+                )
+
+    except Exception:
+
+        # خطای Redis نباید باعث شکست ذخیره خلاصه شود
+        logger.exception(
+            "Mediation alert failed for snapshot %s",
+            snapshot_id,
+        )
 
 
 # فراخوانی مدل زبانی از طریق LiteLLM
@@ -81,6 +135,7 @@ async def run_graph_activity(
     else:
 
         if mediation_decision is None:
+
             raise ValueError(
                 "A human decision is required"
             )
@@ -131,7 +186,6 @@ class SnapshotActivities:
         state: dict,
     ) -> int:
 
-        # بررسی رسیدن گراف به مرحله داوری انسانی
         if state.get("status") != "human_mediation":
 
             raise ValueError(
@@ -154,7 +208,8 @@ class SnapshotActivities:
             state,
             workflow_id=workflow_id,
         )
-        # خلاصه‌سازی خودکار تعارض پس از ذخیره فریز
+
+    # خلاصه‌سازی خودکار تعارض پس از ذخیره فریز
     @activity.defn(name="summarize_freeze")
     async def summarize_freeze(
         self,
@@ -183,21 +238,36 @@ class SnapshotActivities:
             }
         )
 
-        # ذخیره خلاصه در JSONB با حفظ اطلاعات قبلی
-        await self.pool.execute(
+        # ذخیره خلاصه و دریافت شناسه پروژه
+        project_id = await self.pool.fetchval(
             """
             UPDATE execution_states
+
             SET state_data = jsonb_set(
                 state_data,
                 '{conflict_summary}',
                 $2::jsonb
             )
+
             WHERE id = $1
               AND NOT (state_data ? 'conflict_summary')
+
+            RETURNING project_id
             """,
             snapshot_id,
             summary.model_dump_json(),
         )
+
+        # جلوگیری از انتشار تکراری هشدار
+        if project_id is None:
+            return
+
+        # انتشار هشدار پس از ذخیره موفق خلاصه
+        await publish_mediation_alert(
+            project_id,
+            snapshot_id,
+        )
+
     # تغییر وضعیت پروژه و انتشار رویداد ازسرگیری
     @activity.defn(name="set_project_status")
     async def set_project_status(
@@ -217,10 +287,9 @@ class SnapshotActivities:
         # دریافت اتصال از Connection Pool
         async with self.pool.acquire() as conn:
 
-            # اجرای تمام عملیات در یک تراکنش
             async with conn.transaction():
 
-                # قفل کردن پروژه برای جلوگیری از تغییر هم‌زمان
+                # قفل کردن پروژه
                 project = await conn.fetchrow(
                     """
                     SELECT status
@@ -231,7 +300,6 @@ class SnapshotActivities:
                     project_id,
                 )
 
-                # بررسی وجود پروژه
                 if project is None:
 
                     raise ValueError(
@@ -255,7 +323,6 @@ class SnapshotActivities:
                         project_id,
                     )
 
-                    # جلوگیری از ادامه اجرای Snapshot قدیمی
                     if latest_id != snapshot_id:
 
                         raise ValueError(
@@ -272,24 +339,23 @@ class SnapshotActivities:
                         "Project already completed"
                     )
 
-                # جلوگیری از UPDATE و انتشار رویداد تکراری
+                # جلوگیری از انتشار رویداد تکراری
                 if current_status == status:
                     return
 
-                # تشخیص ازسرگیری واقعی پس از داوری
+                # تشخیص ازسرگیری بعد از داوری
                 is_resuming = (
                     status == "Running"
                     and current_status == WAITING_FOR_HUMAN
                 )
 
-                # جلوگیری از Resume بدون شناسه Snapshot
                 if is_resuming and snapshot_id is None:
 
                     raise ValueError(
                         "Snapshot ID is required to resume project"
                     )
 
-                # تغییر وضعیت پروژه و پاک کردن زمان توقف
+                # تغییر وضعیت پروژه
                 await conn.execute(
                     """
                     UPDATE projects
@@ -302,7 +368,7 @@ class SnapshotActivities:
                     status,
                 )
 
-                # انتشار رویداد ازسرگیری داخل تراکنش
+                # انتشار رویداد SSE قبلی
                 if is_resuming and snapshot_id is not None:
 
                     await publish_event(
