@@ -5,7 +5,11 @@ import os
 
 from contextlib import asynccontextmanager, suppress
 
+from redis.asyncio import Redis
+
+from app.mediation_socket import MediationConnectionManager
 from app.events import event_manager, CHANNEL
+
 import asyncpg
 
 from fastapi import (
@@ -367,9 +371,42 @@ async def dispatch(pool, wake):
             pass
 
 
-# مدیریت اتصال دیتابیس و پردازش پس‌زمینه
+# مدیریت چرخه عمر Redis و WebSocket داوری
 @asynccontextmanager
 async def mediation_lifespan(app: FastAPI):
+
+    redis_url = os.getenv(
+        "REDIS_URL",
+        "redis://127.0.0.1:6379/0",
+    )
+
+    # ایجاد Redis Client
+    async with Redis.from_url(redis_url) as redis:
+
+        # ایجاد مدیر اتصال‌های WebSocket داوری
+        manager = MediationConnectionManager(
+            redis
+        )
+
+        # دسترسی به Manager در مسیرهای FastAPI
+        app.state.mediation_manager = manager
+
+        try:
+
+            # اجرای Lifespan قبلی دیتابیس و SSE
+            async with _database_lifespan(app):
+
+                yield
+
+        finally:
+
+            # پاک‌سازی اتصال‌ها و Listenerهای Redis
+            await manager.aclose()
+
+
+# مدیریت اتصال دیتابیس و پردازش پس‌زمینه
+@asynccontextmanager
+async def _database_lifespan(app: FastAPI):
 
     database_url = os.getenv("DATABASE_URL")
 
@@ -428,4 +465,3 @@ async def mediation_lifespan(app: FastAPI):
             app.state.mediation_pool = None
 
             logger.info("SSE Listener stopped")
-            
