@@ -1,15 +1,18 @@
-name: State Freezing CI and Human Mediation CI
+name: State Freezing, Human Mediation and WebSocket CI
 
 on:
   push:
     branches:
       - feature/state-freezing
       - feature/human-mediation
+      - feature/mediation-websocket
 
 permissions:
   contents: read
 
 jobs:
+
+  # اجرای تست‌های بک‌اند
   state-freezing-tests:
     name: State Freezing and Human Mediation Tests
     runs-on: ubuntu-latest
@@ -22,45 +25,77 @@ jobs:
       POETRY_VIRTUALENVS_IN_PROJECT: "true"
 
     steps:
+
+      # دریافت کدهای پروژه
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # راه‌اندازی پایتون
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
+      # نصب Poetry
       - name: Install Poetry
         run: |
           python -m pip install "poetry>=2,<3"
           poetry --version
 
+      # ذخیره وابستگی‌ها برای اجرای سریع‌تر
       - name: Cache dependencies
         uses: actions/cache@v4
         with:
           path: .venv
           key: ${{ runner.os }}-python-3.12-poetry-${{ hashFiles('poetry.lock', 'pyproject.toml') }}
 
+      # نصب وابستگی‌های پروژه
       - name: Install project dependencies
         run: |
           poetry install --no-root --with dev --no-interaction --no-ansi
 
+      # بررسی Docker
       - name: Check Docker
         run: |
           docker --version
           docker compose version
 
+      # بررسی تنظیمات Docker Compose
       - name: Validate Docker Compose files
         run: |
           docker compose -f app/docker-compose.yml --profile worker config --quiet
           docker compose -f tests/compose.recovery.yml config --quiet
 
+      # راه‌اندازی PostgreSQL و Temporal
       - name: Start PostgreSQL and Temporal
         run: |
           docker compose -p freeze-ci \
             -f tests/compose.recovery.yml \
             up -d --wait --wait-timeout 120 db temporal
 
+      # راه‌اندازی Redis برای تست‌های WebSocket
+      - name: Start Redis
+        if: github.ref == 'refs/heads/feature/mediation-websocket'
+        run: |
+          docker run -d \
+            --name mediation-redis-ci \
+            -p 127.0.0.1:6379:6379 \
+            redis:7-alpine
+
+          for attempt in {1..30}; do
+            if docker exec mediation-redis-ci redis-cli ping | grep -q PONG; then
+              echo "Redis is ready."
+              exit 0
+            fi
+
+            echo "Waiting for Redis: $attempt/30"
+            sleep 2
+          done
+
+          echo "Redis did not become ready."
+          exit 1
+
+      # تنظیم متغیرهای محیطی دیتابیس و Temporal
       - name: Configure test environment
         run: |
           DB_ADDRESS=$(docker compose -p freeze-ci \
@@ -77,12 +112,24 @@ jobs:
 
           echo "Test environment configured successfully."
 
+      # تنظیم آدرس Redis برای تست‌ها
+      - name: Configure Redis environment
+        if: github.ref == 'refs/heads/feature/mediation-websocket'
+        run: |
+          echo "REDIS_URL=redis://127.0.0.1:6379/0" >> "$GITHUB_ENV"
+          echo "TEST_REDIS_URL=redis://127.0.0.1:6379/0" >> "$GITHUB_ENV"
+
+          echo "Redis environment configured successfully."
+
+      # بررسی آماده بودن Temporal
       - name: Wait for Temporal
         run: |
           poetry run python - <<'PY'
           import asyncio
           import os
+
           from temporalio.client import Client
+
 
           async def wait_for_temporal():
               address = os.environ["TEMPORAL_ADDRESS"]
@@ -104,48 +151,68 @@ jobs:
                           return
 
                   except Exception as exc:
-                      print(f"Waiting for Temporal: {attempt + 1}/60 - {exc}")
+                      print(
+                          f"Waiting for Temporal: "
+                          f"{attempt + 1}/60 - {exc}"
+                      )
 
                   await asyncio.sleep(2)
 
               raise RuntimeError("Temporal did not become ready")
 
+
           asyncio.run(wait_for_temporal())
           PY
 
+      # اجرای Migrationهای دیتابیس آزمایشی
       - name: Run database migrations
         run: |
           poetry run python -m alembic upgrade head
           poetry run python -m alembic current
 
-      - name: Run State Freezing and Human Mediation tests
+      # اجرای همه تست‌های قبلی و تست‌های جدید
+      - name: Run backend integration tests
+        shell: bash
         run: |
+          TEST_FILES=(
+            tests/test_snapshot.py
+            tests/test_project_status.py
+            tests/test_router.py
+            test_graph.py
+            tests/test_activities.py
+            tests/test_workflow_freezing.py
+            tests/test_crash_recovery.py
+            tests/test_iteration_count.py
+            tests/test_max_iterations.py
+            tests/test_state.py
+            tests/test_mediation_schemas.py
+            tests/test_mediation_resume.py
+            tests/test_temporal_mediation.py
+            tests/test_mediation_api.py
+            tests/test_mediation_e2e.py
+            tests/test_conflict_summarizer.py
+            tests/test_conflict_summary_api.py
+            tests/test_conflict_fallback.py
+            tests/test_stream.py
+          )
+
+          if [[ "$GITHUB_REF" == "refs/heads/feature/mediation-websocket" ]]; then
+            TEST_FILES+=(
+              tests/test_mediation_socket.py
+              tests/test_mediation_ws.py
+              tests/test_mediation_events.py
+            )
+          fi
+
           poetry run python -m pytest \
-            tests/test_snapshot.py \
-            tests/test_project_status.py \
-            tests/test_router.py \
-            test_graph.py \
-            tests/test_activities.py \
-            tests/test_workflow_freezing.py \
-            tests/test_crash_recovery.py \
-            tests/test_iteration_count.py \
-            tests/test_max_iterations.py \
-            tests/test_state.py \
-            tests/test_mediation_schemas.py \
-            tests/test_mediation_resume.py \
-            tests/test_temporal_mediation.py \
-            tests/test_mediation_api.py \
-            tests/test_mediation_e2e.py \
-            tests/test_conflict_summarizer.py \
-            tests/test_conflict_summary_api.py \
-            tests/test_conflict_fallback.py \
-            tests/test_stream.py \
+            "${TEST_FILES[@]}" \
             -v -s \
             --tb=short \
             --disable-warnings \
             -o asyncio_default_fixture_loop_scope=function \
             --junitxml=results.xml
 
+      # بررسی نتیجه تست‌ها و تولید گزارش
       - name: Verify test results
         if: always() && hashFiles('results.xml') != ''
         run: |
@@ -153,17 +220,54 @@ jobs:
           import os
           import xml.etree.ElementTree as ET
 
+
           root = ET.parse("results.xml").getroot()
+
           cases = root.findall(".//testcase")
 
           total = len(cases)
-          failed = sum(c.find("failure") is not None for c in cases)
-          errors = sum(c.find("error") is not None for c in cases)
-          skipped = sum(c.find("skipped") is not None for c in cases)
+
+          failed = sum(
+              case.find("failure") is not None
+              for case in cases
+          )
+
+          errors = sum(
+              case.find("error") is not None
+              for case in cases
+          )
+
+          skipped = sum(
+              case.find("skipped") is not None
+              for case in cases
+          )
+
           passed = total - failed - errors - skipped
 
+          is_websocket_branch = (
+              os.environ["GITHUB_REF"]
+              == "refs/heads/feature/mediation-websocket"
+          )
+
+          websocket_modules = {
+              "test_mediation_socket": 5,
+              "test_mediation_ws": 7,
+              "test_mediation_events": 6,
+          }
+
+          module_counts = {}
+
+          for module in websocket_modules:
+              module_counts[module] = sum(
+                  module in case.get("classname", "").split(".")
+                  for case in cases
+              )
+
+          websocket_total = sum(module_counts.values())
+          previous_total = total - websocket_total
+
           summary = f"""
-          ## State Freezing Test Results
+          ## Backend Test Results
 
           | Result | Count |
           |--------|------:|
@@ -174,17 +278,50 @@ jobs:
           | Skipped | {skipped} |
           """
 
+          if is_websocket_branch:
+              summary += f"""
+          ## WebSocket Test Results
+
+          | Test Group | Count |
+          |------------|------:|
+          | Connection Manager | {module_counts["test_mediation_socket"]} |
+          | WebSocket Endpoint | {module_counts["test_mediation_ws"]} |
+          | Mediation Events | {module_counts["test_mediation_events"]} |
+          | Total WebSocket Tests | {websocket_total} |
+          """
+
           print(summary)
 
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as file:
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8",
+          ) as file:
               file.write(summary)
 
-          if passed < 76 or failed or errors or skipped:
-              raise SystemExit("Required tests did not all pass.")
+          if failed or errors or skipped:
+              raise SystemExit(
+                  "Some required tests failed or were skipped."
+              )
 
-          print("PASS: All State Freezing and Human Mediation tests passed.")
+          if previous_total < 76:
+              raise SystemExit(
+                  "Previous backend test coverage is incomplete."
+              )
+
+          if is_websocket_branch:
+              for module, minimum in websocket_modules.items():
+                  if module_counts[module] < minimum:
+                      raise SystemExit(
+                          f"Missing tests in {module}: "
+                          f"expected at least {minimum}, "
+                          f"found {module_counts[module]}"
+                      )
+
+          print("PASS: All required backend tests passed.")
           PY
 
+      # ذخیره گزارش تست‌ها
       - name: Upload test report
         if: always()
         uses: actions/upload-artifact@v4
@@ -194,14 +331,65 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
 
+      # نمایش لاگ Docker در صورت بروز خطا
       - name: Show Docker logs on failure
         if: failure()
         run: |
           docker compose -p freeze-ci \
             -f tests/compose.recovery.yml logs --tail=100
 
+          if docker container inspect mediation-redis-ci > /dev/null 2>&1; then
+            docker logs mediation-redis-ci --tail=100
+          fi
+
+      # پاک‌سازی Redis آزمایشی
+      - name: Cleanup Redis
+        if: always() && github.ref == 'refs/heads/feature/mediation-websocket'
+        run: |
+          if docker container inspect mediation-redis-ci > /dev/null 2>&1; then
+            docker rm -f mediation-redis-ci
+          fi
+
+      # پاک‌سازی محیط تست
       - name: Cleanup test environment
         if: always()
         run: |
           docker compose -p freeze-ci \
             -f tests/compose.recovery.yml down -v --remove-orphans
+
+  # بررسی مستقل فرانت‌اند
+  frontend-checks:
+    name: Frontend Lint and Build
+    if: github.ref == 'refs/heads/feature/mediation-websocket'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    defaults:
+      run:
+        working-directory: frontend-app
+
+    steps:
+
+      # دریافت کدهای پروژه
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # راه‌اندازی Node.js
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend-app/package-lock.json
+
+      # نصب وابستگی‌های فرانت‌اند
+      - name: Install frontend dependencies
+        run: npm ci
+
+      # بررسی کیفیت کد
+      - name: Run ESLint
+        run: npm run lint
+
+      # بررسی Build نهایی
+      - name: Build frontend
+        run: npm run build
