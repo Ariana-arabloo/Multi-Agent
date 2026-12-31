@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useEffect,
   useMemo,
   useState,
 } from 'react';
@@ -19,68 +20,20 @@ import CustomAgentNode from './CustomAgentNode';
 
 import ConflictEdge from './ConflictEdge';
 
-import { startNewProject } from './services/api';
+import {
+  BASE_URL,
+  startNewProject,
+} from './services/api';
 
 import { useSSE } from './hooks/useSSE';
 
+import {
+  useMediationSocket,
+} from './hooks/useMediationSocket';
 
-// وضعیت انتظار برای تصمیم انسان
+
+// وضعیت انتظار برای داوری انسانی
 const WAITING = 'Waiting_for_Human';
-
-
-// تعریف گره‌های اولیه
-const initialNodes = [
-  {
-    id: '1',
-    position: { x: 250, y: 50 },
-
-    data: {
-      label: 'گره اول',
-    },
-  },
-
-  {
-    id: '2',
-    position: { x: 100, y: 150 },
-
-    data: {
-      label: 'گره دوم',
-    },
-  },
-
-  {
-    id: '3',
-    type: 'customAgent',
-    position: { x: 250, y: 250 },
-
-    data: {
-      label: 'ایجنت جدید',
-      status: 'idle',
-    },
-  },
-];
-
-
-// تعریف یال‌های اولیه
-const initialEdges = [
-  {
-    id: 'edge-1-3',
-
-    source: '1',
-    target: '3',
-
-    animated: false,
-
-    data: {
-      status: 'idle',
-    },
-
-    style: {
-      stroke: '#94a3b8',
-      strokeWidth: 2,
-    },
-  },
-];
 
 
 // تعریف انواع گره‌ها
@@ -95,73 +48,106 @@ const edgeTypes = {
 };
 
 
-// به‌روزرسانی وضعیت پروژه
-function updateProject(previous, event) {
+// گره‌های اولیه بوم
+const initialNodes = [
 
-  switch (event.type) {
+  {
+    id: '1',
 
-    // بازیابی وضعیت از دیتابیس
-    case 'PROJECT_STATE':
+    position: {
+      x: 250,
+      y: 50,
+    },
 
-      return {
-        status: event.status,
+    data: {
+      label: 'گره اول',
+    },
+  },
 
-        conflict: event.status === WAITING
-          ? event.conflict
-          : null,
-      };
+  {
+    id: '2',
 
+    position: {
+      x: 100,
+      y: 150,
+    },
 
-    // دریافت رویداد توقف
-    case 'ACTION_REQUIRED':
+    data: {
+      label: 'گره دوم',
+    },
+  },
 
-      if (
-        previous.status === WAITING &&
-        String(previous.conflict?.execution_state_id)
-          === String(event.execution_state_id)
-      ) {
+  {
+    id: '3',
 
-        return previous;
+    type: 'customAgent',
 
-      }
+    position: {
+      x: 250,
+      y: 250,
+    },
 
-      return {
-        status: WAITING,
-        conflict: event,
-      };
+    data: {
+      label: 'ایجنت جدید',
+      status: 'idle',
+    },
+  },
 
-
-    // دریافت رویداد ازسرگیری
-    case 'RESUMED':
-
-      // جلوگیری از رفع اشتباه تعارض جدید
-      if (
-        previous.conflict &&
-        String(previous.conflict.execution_state_id)
-          !== String(event.execution_state_id)
-      ) {
-
-        return previous;
-
-      }
-
-      return {
-        status: 'Running',
-        conflict: null,
-      };
+];
 
 
-    default:
+// تنظیمات پیش‌فرض یال‌ها
+const edgeDefaults = {
 
-      return previous;
+  animated: false,
 
-  }
+  data: {
+    status: 'idle',
+  },
 
-}
+  style: {
+    stroke: '#94a3b8',
+    strokeWidth: 2,
+  },
+
+};
 
 
-// اعمال اطلاعات تعارض روی یال مربوطه
-function displayEdges(edges, conflict) {
+// یال‌های اولیه
+const initialEdges = [
+
+  {
+    ...edgeDefaults,
+
+    id: 'edge-1-3',
+
+    source: '1',
+
+    target: '3',
+  },
+
+];
+
+
+// استایل مشترک پیام‌های وضعیت
+const notice = {
+
+  padding: 10,
+
+  background: '#fef3c7',
+
+  color: '#854d0e',
+
+  textAlign: 'center',
+
+};
+
+
+// نمایش تعارض روی یال مربوطه
+function displayEdges(
+  edges,
+  conflict
+) {
 
   if (!conflict) {
     return edges;
@@ -169,25 +155,25 @@ function displayEdges(edges, conflict) {
 
   return edges.map((edge) => {
 
-    // تشخیص دقیق گره مبدا و مقصد
     if (
       edge.source !== String(conflict.source_node) ||
       edge.target !== String(conflict.target_node)
     ) {
-
       return edge;
-
     }
 
     return {
+
       ...edge,
 
       data: {
+
         ...edge.data,
 
         status: 'conflict',
 
         conflict: {
+
           executionStateId: String(
             conflict.execution_state_id
           ),
@@ -197,8 +183,11 @@ function displayEdges(edges, conflict) {
           timestamp: conflict.timestamp,
 
           previousStatus: edge.data?.status,
+
         },
+
       },
+
     };
 
   });
@@ -206,61 +195,380 @@ function displayEdges(edges, conflict) {
 }
 
 
-// نمایش نشانگر وضعیت پروژه
-function ProjectStatusBadge({ status }) {
+// مدیریت تغییر وضعیت پروژه
+function updateProject(
+  prev,
+  event
+) {
 
-  if (status !== WAITING) {
-    return null;
+  const old = Number(
+    prev.conflict?.execution_state_id || 0
+  );
+
+
+  // ادامه اجرای Workflow
+  if (event.type === 'RESUMED') {
+
+    const id = Number(
+      event.execution_state_id
+    );
+
+    // جلوگیری از پردازش رویداد فریز قدیمی
+    if (
+      id < old ||
+      id < prev.closed
+    ) {
+      return prev;
+    }
+
+    return {
+
+      status: 'Running',
+
+      conflict: null,
+
+      closed: Math.max(
+        id,
+        prev.closed
+      ),
+
+    };
+
   }
+
+
+  // وضعیت پروژه در حالت عادی
+  if (event.status !== WAITING) {
+
+    return {
+
+      status: event.status,
+
+      conflict: null,
+
+      closed: Math.max(
+        prev.closed,
+        old
+      ),
+
+    };
+
+  }
+
+
+  // دریافت تعارض از SSE یا وضعیت ذخیره‌شده
+  const conflict = (
+    event.type === 'ACTION_REQUIRED'
+      ? event
+      : event.conflict
+  );
+
+  const id = Number(
+    conflict?.execution_state_id
+  );
+
+
+  // جلوگیری از باز شدن مجدد داوری قبلی
+  if (
+    !id ||
+    id <= prev.closed ||
+    id < old
+  ) {
+    return prev;
+  }
+
+  return {
+
+    ...prev,
+
+    status: WAITING,
+
+    conflict,
+
+  };
+
+}
+
+
+// پنل ساده داوری انسانی
+function MediationPanel({
+  projectId,
+  snapshotId,
+}) {
+
+  const [summary, setSummary] =
+    useState(null);
+
+  const [error, setError] =
+    useState('');
+
+  const [busy, setBusy] =
+    useState(false);
+
+  const [reload, setReload] =
+    useState(0);
+
+
+  const base =
+    BASE_URL + '/projects/' + projectId;
+
+
+  // دریافت خلاصه تعارض
+  useEffect(() => {
+
+    const controller = new AbortController();
+
+    async function load() {
+
+      try {
+
+        const res = await fetch(
+          base + '/conflict-summary',
+          {
+            signal: controller.signal,
+
+            cache: 'no-store',
+          }
+        );
+
+        if (res.status !== 200) {
+
+          throw new Error();
+
+        }
+
+        const result = await res.json();
+
+        if (
+          String(result.execution_state_id)
+            !== snapshotId ||
+
+          !result.conflict_summary
+        ) {
+
+          throw new Error();
+
+        }
+
+        if (!controller.signal.aborted) {
+
+          setSummary(
+            result.conflict_summary
+          );
+
+        }
+
+      } catch {
+
+        if (!controller.signal.aborted) {
+
+          setError(
+            'خلاصه در دسترس نیست.'
+          );
+
+        }
+
+      }
+
+    }
+
+    void load();
+
+    return () => controller.abort();
+
+  }, [
+    base,
+    snapshotId,
+    reload,
+  ]);
+
+
+  // ثبت دستور دستی از طریق API قبلی
+  async function submit(e) {
+
+    e.preventDefault();
+
+    if (busy) return;
+
+    const text = new FormData(
+      e.currentTarget
+    ).get('instruction').trim();
+
+    if (!text) return;
+
+    setBusy(true);
+
+    setError('');
+
+    try {
+
+      const res = await fetch(
+        base + '/mediate',
+        {
+
+          method: 'POST',
+
+          headers: {
+
+            'Content-Type': 'application/json',
+
+            'X-Execution-State-Id': snapshotId,
+
+          },
+
+          body: JSON.stringify({
+
+            action: 'manual_prompt',
+
+            manual_instruction: text,
+
+          }),
+
+        }
+      );
+
+      // تصمیم قبلاً توسط کاربر دیگری ثبت شده
+      if (res.status === 409) {
+
+        setError(
+          'وضعیت داوری تغییر کرده. منتظر به‌روزرسانی پروژه هستیم.'
+        );
+
+        return;
+
+      }
+
+      if (res.status !== 202) {
+
+        throw new Error();
+
+      }
+
+      // بسته شدن پنل توسط WebSocket یا SSE انجام می‌شود
+
+    } catch {
+
+      setBusy(false);
+
+      setError(
+        'ثبت تصمیم تأیید نشد. وضعیت پروژه را بررسی کنید.'
+      );
+
+    }
+
+  }
+
 
   return (
 
-    <div
-      role="status"
-
-      aria-live="polite"
+    <aside
 
       dir="rtl"
 
-      data-testid="attention-badge"
+      data-testid="mediation-panel"
 
       style={{
-        display: 'inline-flex',
-        alignItems: 'center',
-        gap: '8px',
-
-        padding: '9px 16px',
-
-        backgroundColor: '#fef3c7',
-
-        color: '#854d0e',
-
-        border: '1px solid #facc15',
-
-        borderRadius: '24px',
-
-        fontSize: '14px',
-
-        fontWeight: 'bold',
-
-        whiteSpace: 'nowrap',
+        padding: 16,
+        background: '#fff7ed',
+        color: '#422006',
+        maxHeight: '40vh',
+        overflow: 'auto',
       }}
+
     >
 
-      <span
-        aria-hidden="true"
-        style={{
-          fontSize: '18px',
-        }}
-      >
-        ⚠️
-      </span>
+      <strong role="alert">
 
-      <span>
-        نیاز به توجه شما
-      </span>
+        پنل داوری باز شد
 
-    </div>
+      </strong>
+
+
+      {summary && (
+
+        <p>
+
+          {summary.one_line_summary}
+
+        </p>
+
+      )}
+
+
+      {error && (
+
+        <p role="status">
+
+          {error}
+
+        </p>
+
+      )}
+
+
+      {!summary && error && (
+
+        <button
+
+          onClick={() => {
+
+            setError('');
+
+            setReload(
+              (n) => n + 1
+            );
+
+          }}
+
+        >
+
+          تلاش مجدد
+
+        </button>
+
+      )}
+
+
+      <form onSubmit={submit}>
+
+        <input
+
+          required
+
+          name="instruction"
+
+          disabled={busy}
+
+          aria-label="دستور داوری"
+
+          placeholder="دستور داوری"
+
+          style={{
+            padding: 8,
+          }}
+
+        />
+
+
+        <button
+
+          disabled={busy}
+
+          style={{
+            padding: 8,
+          }}
+
+        >
+
+          {busy
+            ? 'در انتظار نتیجه…'
+            : 'ارسال دستور'}
+
+        </button>
+
+      </form>
+
+    </aside>
 
   );
 
@@ -275,26 +583,203 @@ function ProjectCanvas({
   onStartProject,
 }) {
 
-  const [nodes, setNodes, onNodesChange] =
-    useNodesState(initialNodes);
+  const [
+    nodes,
+    setNodes,
+    onNodesChange,
+  ] = useNodesState(initialNodes);
 
-  const [edges, setEdges, onEdgesChange] =
-    useEdgesState(initialEdges);
+
+  const [
+    edges,
+    setEdges,
+    onEdgesChange,
+  ] = useEdgesState(initialEdges);
 
 
-  // نگهداری وضعیت پروژه و تعارض فعال
-  const [projectState, setProjectState] = useState({
+  // وضعیت پروژه و آخرین فریز بسته‌شده
+  const [state, setState] = useState({
 
-    status: projectId ? 'Loading' : 'idle',
+    status: projectId
+      ? 'Loading'
+      : 'idle',
 
     conflict: null,
+
+    closed: 0,
 
   });
 
 
-  // نگهداری شناسه تعارض انتخاب‌شده
-  const [selectedConflictId, setSelectedConflictId] =
+  const [selected, setSelected] =
     useState(null);
+
+  const [alertId, setAlertId] =
+    useState(null);
+
+  const [wsError, setWsError] =
+    useState(null);
+
+
+  // شناسه فریز فعال
+  const sid = String(
+    state.conflict?.execution_state_id ?? ''
+  );
+
+
+  // شرط اصلی فعال شدن WebSocket
+  const enabled = (
+    state.status === WAITING &&
+    !!sid
+  );
+
+
+  // مدیریت رویدادهای قبلی SSE
+  const onEvent = useCallback((event) => {
+
+    if (
+      [
+        'PROJECT_STATE',
+        'ACTION_REQUIRED',
+        'RESUMED',
+      ].includes(event.type)
+    ) {
+
+      setState((prev) =>
+        updateProject(prev, event)
+      );
+
+      return;
+
+    }
+
+
+    // به‌روزرسانی وضعیت گره‌ها
+    if (event.node_id == null) {
+      return;
+    }
+
+    setNodes((list) =>
+
+      list.map((node) =>
+
+        node.id === String(event.node_id) &&
+        node.data.status !== event.status
+
+          ? {
+
+              ...node,
+
+              data: {
+
+                ...node.data,
+
+                status: event.status,
+
+              },
+
+            }
+
+          : node
+
+      )
+
+    );
+
+  }, [setNodes]);
+
+
+  // اتصال SSE قبلی پروژه
+  const {
+
+    connectionStatus,
+
+    syncError,
+
+  } = useSSE(
+    projectId,
+    onEvent
+  );
+
+
+  // اتصال اختصاصی WebSocket داوری
+  useMediationSocket({
+
+    projectId,
+
+    executionStateId: sid,
+
+    enabled,
+
+
+    // نمایش پنل هنگام دریافت هشدار
+    onAlert: (id) => {
+
+      setAlertId(id);
+
+    },
+
+
+    // مدیریت خطای ارتباط
+    onError: (id, text) => {
+
+      setWsError({
+        sid: id,
+        text,
+      });
+
+    },
+
+
+    // همگام‌سازی بعد از قطع غیرمنتظره
+    onSync: (id, result) => {
+
+      if (sid === id) {
+
+        onEvent({
+
+          ...result,
+
+          type: 'PROJECT_STATE',
+
+        });
+
+      }
+
+    },
+
+
+    // بستن پنل بعد از حل تعارض
+    onEnd: (id) => {
+
+      setState((prev) => {
+
+        if (
+          String(
+            prev.conflict?.execution_state_id
+          ) !== id
+        ) {
+          return prev;
+        }
+
+        return {
+
+          status: 'Syncing',
+
+          conflict: null,
+
+          closed: Math.max(
+            prev.closed,
+            Number(id)
+          ),
+
+        };
+
+      });
+
+    },
+
+  });
 
 
   // محاسبه یال‌های قابل نمایش
@@ -302,145 +787,41 @@ function ProjectCanvas({
 
     return displayEdges(
       edges,
-      projectState.conflict
+      state.conflict
     );
 
-  }, [edges, projectState.conflict]);
+  }, [
+    edges,
+    state.conflict,
+  ]);
 
 
-  // دریافت تعارض انتخاب‌شده برای پنل داوری
-  const selectedConflictEdge = useMemo(() => {
+  // دریافت یال تعارض انتخاب‌شده
+  const selectedEdge = visibleEdges.find(
 
-    if (!selectedConflictId) {
-      return null;
-    }
+    (edge) =>
 
-    return visibleEdges.find(
-      (edge) =>
-        edge.selected &&
-        edge.data?.status === 'conflict' &&
-        edge.data.conflict.executionStateId
-          === selectedConflictId
-    ) ?? null;
+      edge.selected &&
 
-  }, [visibleEdges, selectedConflictId]);
+      edge.data?.status === 'conflict' &&
 
+      edge.data.conflict.executionStateId
+        === selected
 
-  // پردازش رویدادهای SSE و وضعیت بازیابی‌شده
-  const handleSSEEvent = useCallback((event) => {
-
-    switch (event.type) {
-
-      case 'PROJECT_STATE':
-      case 'ACTION_REQUIRED':
-      case 'RESUMED':
-
-        setProjectState((previous) =>
-          updateProject(previous, event)
-        );
-
-
-        // پاک کردن انتخاب تعارض برطرف‌شده
-        if (event.type === 'RESUMED') {
-
-          setSelectedConflictId((current) =>
-
-            current === String(event.execution_state_id)
-              ? null
-              : current
-
-          );
-
-        }
-
-
-        // همگام‌سازی انتخاب با وضعیت ذخیره‌شده
-        if (event.type === 'PROJECT_STATE') {
-
-          setSelectedConflictId((current) =>
-
-            current === String(
-              event.conflict?.execution_state_id
-            )
-              ? current
-              : null
-
-          );
-
-        }
-
-        break;
-
-
-      // مدیریت وضعیت گره‌ها
-      default:
-
-        if (event.node_id == null) {
-          return;
-        }
-
-        setNodes((currentNodes) =>
-          currentNodes.map((node) => {
-
-            if (
-              node.id !== String(event.node_id) ||
-              node.data.status === event.status
-            ) {
-
-              return node;
-
-            }
-
-            return {
-              ...node,
-
-              data: {
-                ...node.data,
-                status: event.status,
-              },
-            };
-
-          })
-        );
-
-        break;
-
-    }
-
-  }, [setNodes]);
-
-
-  // اتصال به SSE پروژه
-  const {
-    connectionStatus,
-    syncError,
-  } = useSSE(
-    projectId,
-    handleSSEEvent
   );
 
 
   // ایجاد اتصال جدید بین گره‌ها
   const onConnect = useCallback((params) => {
 
-    setEdges((currentEdges) =>
+    setEdges((list) =>
 
       addEdge(
         {
           ...params,
-
-          animated: false,
-
-          data: {
-            status: 'idle',
-          },
-
-          style: {
-            stroke: '#94a3b8',
-            strokeWidth: 2,
-          },
+          ...edgeDefaults,
         },
-        currentEdges
+        list
       )
 
     );
@@ -448,175 +829,108 @@ function ProjectCanvas({
   }, [setEdges]);
 
 
-  // انتخاب یال تعارض
-  const handleEdgeClick = useCallback((_, edge) => {
-
-    if (import.meta.env.DEV) {
-
-      console.log('Selected edge:', edge);
-
-      console.log(
-        'Edge status:',
-        edge.data?.status
-      );
-
-      console.log(
-        'Conflict data:',
-        edge.data?.conflict
-      );
-
-    }
-
-    if (edge.data?.status !== 'conflict') {
-
-      setSelectedConflictId(null);
-
-      return;
-
-    }
-
-    setSelectedConflictId(
-      edge.data.conflict.executionStateId
-    );
-
-    if (import.meta.env.DEV) {
-
-      console.log('Conflict edge clicked:', {
-
-        edgeId: edge.id,
-
-        projectId,
-
-        sourceNode: edge.source,
-
-        targetNode: edge.target,
-
-        executionStateId:
-          edge.data.conflict.executionStateId,
-
-        reason: edge.data.conflict.reason,
-
-      });
-
-    }
-
-  }, [projectId]);
-
-
-  // خروج از حالت انتخاب تعارض
-  const handlePaneClick = useCallback(() => {
-
-    setSelectedConflictId(null);
-
-  }, []);
-
-
   return (
 
     <div
+
       style={{
         width: '100vw',
         height: '100vh',
         display: 'flex',
         flexDirection: 'column',
       }}
+
     >
 
       {/* هدر پروژه */}
-      <div
+
+      <header
+
         style={{
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
-
           padding: '15px 20px',
-
-          backgroundColor: '#f8fafc',
-
-          borderBottom: '1px solid #e2e8f0',
-
-          gap: '15px',
-
+          background: '#f8fafc',
           flexWrap: 'wrap',
+          gap: 15,
         }}
+
       >
 
-        {/* دکمه استارت و شناسه پروژه */}
-        <div
+        <button
+
+          onClick={onStartProject}
+
+          disabled={isLoading}
+
           style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '20px',
-            flexWrap: 'wrap',
+            padding: '10px 20px',
+            background: '#007bff',
+            color: 'white',
+            border: 0,
+            borderRadius: 5,
           }}
+
         >
 
-          <button
-            onClick={onStartProject}
+          {isLoading
+            ? 'در حال ساخت...'
+            : '🚀 استارت پروژه'}
 
-            disabled={isLoading}
+        </button>
+
+
+        {projectId && (
+
+          <strong
 
             style={{
-              padding: '10px 20px',
-
-              cursor: isLoading ? 'wait' : 'pointer',
-
-              backgroundColor: '#007bff',
-
-              color: 'white',
-
-              border: 'none',
-
-              borderRadius: '5px',
-
-              fontSize: '16px',
+              color: '#166534',
             }}
+
           >
 
-            {isLoading
-              ? 'در حال ساخت...'
-              : '🚀 استارت پروژه'}
+            شناسه پروژه: {projectId}
 
-          </button>
+          </strong>
 
-
-          {projectId && (
-
-            <span
-              style={{
-                fontWeight: 'bold',
-                color: '#166534',
-              }}
-            >
-
-              شناسه پروژه: {projectId}
-
-            </span>
-
-          )}
-
-        </div>
+        )}
 
 
-        {/* نشانگر نیاز به توجه کاربر */}
-        <ProjectStatusBadge
-          status={projectState.status}
-        />
+        {/* نشانگر نیاز به داوری */}
 
-      </div>
+        {enabled && (
+
+          <strong
+
+            role="status"
+
+            dir="rtl"
+
+            data-testid="attention-badge"
+
+            style={{
+              ...notice,
+              borderRadius: 24,
+            }}
+
+          >
+
+            ⚠️ نیاز به توجه شما
+
+          </strong>
+
+        )}
+
+      </header>
 
 
       {/* خطای ساخت پروژه */}
+
       {startError && (
 
-        <div
-          style={{
-            padding: '10px',
-            color: '#92400e',
-            backgroundColor: '#fef3c7',
-            textAlign: 'center',
-          }}
-        >
+        <div style={notice}>
 
           {startError}
 
@@ -625,17 +939,11 @@ function ProjectCanvas({
       )}
 
 
-      {/* وضعیت بازیابی اطلاعات */}
+      {/* خطای بازیابی وضعیت */}
+
       {syncError && (
 
-        <div
-          style={{
-            padding: '10px',
-            color: '#92400e',
-            backgroundColor: '#fef3c7',
-            textAlign: 'center',
-          }}
-        >
+        <div style={notice}>
 
           {syncError}
 
@@ -644,47 +952,83 @@ function ProjectCanvas({
       )}
 
 
-      {/* وضعیت اتصال به سرور */}
-      {(
-        connectionStatus === 'reconnecting' ||
-        connectionStatus === 'disconnected'
-      ) && (
+      {/* اتصال مجدد SSE */}
 
-        <div
-          style={{
-            padding: '10px',
-            color: '#92400e',
-            backgroundColor: '#fef3c7',
-            textAlign: 'center',
-          }}
-        >
+      {connectionStatus === 'reconnecting' && (
 
-          {connectionStatus === 'reconnecting'
-            ? 'در حال اتصال مجدد به سرور...'
-            : 'ارتباط با سرور برقرار نیست.'}
+        <div style={notice}>
+
+          در حال اتصال مجدد به سرور...
 
         </div>
 
       )}
 
 
+      {connectionStatus === 'disconnected' && (
+
+        <div style={notice}>
+
+          ارتباط با سرور برقرار نیست.
+
+        </div>
+
+      )}
+
+
+      {/* خطای WebSocket */}
+
+      {enabled &&
+        wsError?.sid === sid &&
+        wsError.text && (
+
+          <div style={notice}>
+
+            {wsError.text}
+
+          </div>
+
+        )}
+
+
+      {/* نمایش پنل داوری بعد از دریافت هشدار */}
+
+      {enabled && alertId === sid && (
+
+        <MediationPanel
+
+          key={sid}
+
+          projectId={projectId}
+
+          snapshotId={sid}
+
+        />
+
+      )}
+
+
       {/* بوم گرافیکی */}
+
       <div
+
         data-selected-conflict-edge={
-          selectedConflictEdge?.id
+          selectedEdge?.id
         }
 
         data-project-status={
-          projectState.status
+          state.status
         }
 
         style={{
           flex: 1,
           minHeight: 0,
         }}
+
       >
 
         <ReactFlow
+
           nodes={nodes}
 
           edges={visibleEdges}
@@ -699,11 +1043,21 @@ function ProjectCanvas({
 
           onConnect={onConnect}
 
-          onEdgeClick={handleEdgeClick}
+          onEdgeClick={(_, edge) =>
 
-          onPaneClick={handlePaneClick}
+            setSelected(
+              edge.data?.conflict?.executionStateId
+                ?? null
+            )
+
+          }
+
+          onPaneClick={() =>
+            setSelected(null)
+          }
 
           fitView
+
         >
 
           <Background />
@@ -714,9 +1068,6 @@ function ProjectCanvas({
 
       </div>
 
-
-      {/* محل اتصال پنل داوری در هفته ششم */}
-
     </div>
 
   );
@@ -724,118 +1075,106 @@ function ProjectCanvas({
 }
 
 
-// دریافت شناسه پروژه از URL
-function getInitialProjectId() {
-
-  const projectId = new URLSearchParams(
-    window.location.search
-  ).get('projectId');
-
-  if (
-    !projectId ||
-    !/^[1-9]\d*$/.test(projectId)
-  ) {
-
-    return null;
-
-  }
-
-  return projectId;
-
-}
-
-
 // کامپوننت اصلی برنامه
-function App() {
+export default function App() {
 
-  const [projectId, setProjectId] = useState(
-    getInitialProjectId
-  );
+  // دریافت شناسه پروژه از URL
+  const [projectId, setProjectId] = useState(() => {
 
-  const [isLoading, setIsLoading] =
+    const id = new URLSearchParams(
+      window.location.search
+    ).get('projectId');
+
+    return /^[1-9]\d*$/.test(id ?? '')
+      ? id
+      : null;
+
+  });
+
+
+  const [loading, setLoading] =
     useState(false);
 
-  const [startError, setStartError] =
+  const [error, setError] =
     useState('');
 
 
   // ساخت پروژه جدید
-  const handleStartProject = async () => {
+  async function start() {
 
-    setIsLoading(true);
+    setLoading(true);
 
-    setStartError('');
+    setError('');
 
     try {
 
       const result = await startNewProject({
+
         name: 'پروژه تستی من',
-        budget: 5000.0,
+
+        budget: 5000,
+
       });
 
       if (!result.project_id) {
 
-        throw new Error('Project ID is missing');
+        throw new Error();
 
       }
 
-      const newProjectId = String(
+      const id = String(
         result.project_id
       );
 
       // ذخیره شناسه پروژه در URL
-      const url = new URL(window.location.href);
+      const url = new URL(
+        window.location.href
+      );
 
       url.searchParams.set(
         'projectId',
-        newProjectId
+        id
       );
 
       window.history.replaceState(
         null,
         '',
-        url.toString()
+        url
       );
 
-      setProjectId(newProjectId);
+      setProjectId(id);
 
-    } catch (error) {
+    } catch {
 
-      console.error(
-        'Project creation failed:',
-        error
-      );
-
-      setStartError(
+      setError(
         'شروع پروژه با مشکل مواجه شد.'
       );
 
     } finally {
 
-      setIsLoading(false);
+      setLoading(false);
 
     }
 
-  };
+  }
 
 
   return (
 
     <ProjectCanvas
+
       key={projectId ?? 'no-project'}
 
       projectId={projectId}
 
-      isLoading={isLoading}
+      isLoading={loading}
 
-      startError={startError}
+      startError={error}
 
-      onStartProject={handleStartProject}
+      onStartProject={start}
+
     />
 
   );
 
 }
-
-
-export default App;
