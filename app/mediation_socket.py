@@ -91,7 +91,7 @@ class MediationConnectionManager:
 
         self._tasks: set[asyncio.Task] = set()
 
-        self._rooms: dict[str, _Room] = {}-
+        self._rooms: dict[str, _Room] = {}
 
     # انتشار پیام داوری در Redis
     async def publish(

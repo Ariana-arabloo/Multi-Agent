@@ -30,6 +30,7 @@ from app.schemas import (
 from schemas import ConflictSummarySchema
 
 from pydantic import ValidationError
+
 from app.core.conflict_summarizer import (
     fallback_summary,
 )
@@ -40,6 +41,8 @@ from app.mediation_api import (
     mediation_lifespan,
     router as mediation_router,
 )
+
+from app.mediation_ws import router as mediation_ws_router
 
 from workflows import AgenticWorkflow
 
@@ -57,6 +60,10 @@ app = FastAPI(
 
 # اتصال مسیر داوری انسانی
 app.include_router(mediation_router)
+
+
+# اتصال مسیر WebSocket داوری انسانی
+app.include_router(mediation_ws_router)
 
 
 # تنظیمات ارتباط فرانت‌اند و بک‌اند
@@ -352,7 +359,6 @@ async def get_project_status(
     }
 
 
-
 # دریافت خلاصه تعارض فعال پروژه
 @app.get(
     "/api/v1/projects/{project_id}/conflict-summary",
@@ -511,7 +517,6 @@ async def get_conflict_summary(
         conflict_summary=summary,
         logs=logs,
     )
-
 
 
 # استریم رویدادهای پروژه
